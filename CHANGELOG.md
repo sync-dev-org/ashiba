@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0
+
+New feature. There are no breaking changes or migrations.
+
+- Add `ashiba.build.extract_recipe_archive` to download, verify, and extract
+  recipe archives into a caller-owned directory for inspection, editing, and
+  export outside the consumer's locked dependency graph.
+
 ## 0.1.1
 
 Bug fix. There are no breaking changes or migrations.

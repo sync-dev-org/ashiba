@@ -38,7 +38,7 @@ depends_on = ["ashiba.preparation", "ashiba.settings", "ashiba.errors"]
 
 [[interfaces]]
 from = ['^ashiba\.build$']
-expose = ['^Backend$', '^Settings$', '^PreparationResult$', '^load_settings$', '^prepare$', '^get_requires_for_build_wheel$', '^get_requires_for_build_editable$', '^get_requires_for_build_sdist$', '^build_wheel$', '^build_editable$', '^build_sdist$']
+expose = ['^Backend$', '^Settings$', '^PreparationResult$', '^load_settings$', '^prepare$', '^extract_recipe_archive$', '^get_requires_for_build_wheel$', '^get_requires_for_build_editable$', '^get_requires_for_build_sdist$', '^build_wheel$', '^build_editable$', '^build_sdist$']
 
 [[modules]]
 path = "ashiba.cli"
@@ -66,7 +66,7 @@ expose = ['^Conan$', '^checked_conan$', '^build_environment$']
 
 [[interfaces]]
 from = ['^ashiba\.preparation$']
-expose = ['^prepare$', '^PreparationResult$']
+expose = ['^prepare$', '^PreparationResult$', '^extract_recipe_archive$']
 
 [[interfaces]]
 from = ['^ashiba\.cli$']

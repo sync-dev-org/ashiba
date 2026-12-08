@@ -11,7 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ashiba.errors import AshibaError
-from ashiba.preparation import PreparationResult, prepare
+from ashiba.preparation import PreparationResult, extract_recipe_archive, prepare
 from ashiba.settings import Settings, load_sdist_settings, load_settings
 
 __all__ = [
@@ -20,6 +20,7 @@ __all__ = [
     "PreparationResult",
     "load_settings",
     "prepare",
+    "extract_recipe_archive",
     "get_requires_for_build_wheel",
     "get_requires_for_build_editable",
     "get_requires_for_build_sdist",

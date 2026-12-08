@@ -6,7 +6,10 @@ import json
 import os
 import subprocess
 import tarfile
+import threading
+import traceback
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -67,6 +70,252 @@ def settings_fixture(tmp_path, lock, *, archive=None, names=("sdk",), checksum=N
         )
     (tmp_path / "ashiba.toml").write_text(values)
     return load_settings(tmp_path, environ={})
+
+
+@pytest.mark.req("SP-ASHIBA-035")
+@pytest.mark.parametrize("as_string", [False, True], ids=["path", "string"])
+@pytest.mark.parametrize("existing", [False, True], ids=["new", "empty"])
+def test_extract_recipe_archive_leaves_unlocked_recipes_for_editing_and_export(
+    tmp_path, conan, monkeypatch, as_string, existing
+):
+    """The caller retains editable recipes without lock checks or automatic export."""
+    archive = archive_fixture(tmp_path, ("sdk", "unlocked"))
+    original = archive.read_bytes()
+    destination = tmp_path / "caller" / "recipes"
+    if existing:
+        destination.mkdir(parents=True)
+    calls = observe_processes(monkeypatch)
+    result = preparation.extract_recipe_archive(
+        str(archive) if as_string else archive,
+        hashlib.sha256(original).hexdigest().upper(),
+        destination,
+        conan_version="2.34.0",
+        environ=conan.environment,
+    )
+    assert result == destination
+    assert calls and all(command[1:] == ["--version"] for command in calls)
+    assert (result / "recipes" / "sdk" / "conanfile.py").read_bytes() == recipe_source(
+        "sdk"
+    )
+    recipe = result / "recipes" / "unlocked"
+    assert (recipe / "conanfile.py").read_bytes() == recipe_source("unlocked")
+    assert not conan.recipe_cached("unlocked/9.0#" + "0" * 32)
+    (recipe / "conanfile.py").write_bytes(
+        recipe_source("unlocked", extra="    exports = 'caller.txt'\n")
+    )
+    (recipe / "caller.txt").write_text("caller-owned changes\n")
+    reference = conan.export_recipe(recipe, "unlocked/9.0#" + "0" * 32)
+    assert reference.startswith("unlocked/9.0#")
+    assert (conan.recipe_folder(reference) / "caller.txt").read_text() == (
+        "caller-owned changes\n"
+    )
+    assert (recipe / "caller.txt").is_file()
+    assert archive.read_bytes() == original
+
+
+@pytest.mark.req("SP-ASHIBA-008")
+@pytest.mark.req("SP-ASHIBA-035")
+@pytest.mark.parametrize("existing", [False, True], ids=["new", "empty"])
+def test_extract_recipe_archive_rejects_wrong_checksum_before_extracting(
+    tmp_path, conan, existing
+):
+    """A wrong hash takes precedence over parsing and leaves no destination files."""
+    archive = tmp_path / "not-an-archive"
+    archive.write_bytes(b"not a tar archive")
+    destination = tmp_path / "destination"
+    if existing:
+        destination.mkdir()
+    with pytest.raises(AshibaError) as caught:
+        preparation.extract_recipe_archive(
+            archive,
+            "0" * 64,
+            destination,
+            conan_version="2.34.0",
+            environ=conan.environment,
+        )
+    assert caught.value.operation == "verify recipe archive"
+    assert "SHA-256" in caught.value.reason
+    assert caught.value.next_action
+    assert not list(destination.rglob("*"))
+    assert set(tmp_path.iterdir()) == (
+        {archive, tmp_path / "home", destination}
+        if existing
+        else {archive, tmp_path / "home"}
+    )
+
+
+@pytest.mark.req("SP-ASHIBA-035")
+@pytest.mark.parametrize("contents", ["file", "directory", "nested-directory"])
+def test_extract_recipe_archive_preserves_nonempty_destinations_before_any_operations(
+    tmp_path, monkeypatch, contents
+):
+    """An occupied destination is rejected without a CLI call or file changes."""
+    destination = tmp_path / "destination"
+    destination.mkdir()
+    if contents == "file":
+        (destination / "keep.txt").write_bytes(b"keep this file")
+    else:
+        child = destination / "keep"
+        child.mkdir()
+        if contents == "nested-directory":
+            (child / "keep.txt").write_bytes(b"keep this nested file")
+    before = {
+        path.relative_to(tmp_path): path.read_bytes() if path.is_file() else None
+        for path in tmp_path.rglob("*")
+    }
+    calls = observe_processes(monkeypatch)
+    with pytest.raises(AshibaError) as caught:
+        preparation.extract_recipe_archive(
+            tmp_path / "missing-archive",
+            "0" * 64,
+            destination,
+            conan_version="2.34.0",
+            environ={"PATH": str(tmp_path / "no-cli")},
+        )
+    assert "destination" in caught.value.operation
+    assert caught.value.next_action
+    assert not calls
+    assert {
+        path.relative_to(tmp_path): path.read_bytes() if path.is_file() else None
+        for path in tmp_path.rglob("*")
+    } == before
+
+
+@pytest.mark.req("SP-ASHIBA-008")
+@pytest.mark.req("SP-ASHIBA-010")
+@pytest.mark.req("SP-ASHIBA-035")
+@pytest.mark.parametrize("response", ["success", "wrong-checksum", "download-failure"])
+def test_extract_recipe_archive_downloads_with_real_conan_and_sanitizes_failures(
+    tmp_path, conan, monkeypatch, capsys, response
+):
+    """URL downloads verify contents and erase temporary files, even on failure."""
+    token = "fixture-only-extraction-download-token"
+    archive = archive_fixture(tmp_path)
+    content = archive.read_bytes()
+    checksum = hashlib.sha256(content).hexdigest()
+    environment = {**conan.environment, "GH_TOKEN": token, "GITHUB_TOKEN": token}
+    before = dict(environment)
+    requests, calls = [], []
+    real_run = subprocess.run
+
+    class Assets(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            requests.append(self.path)
+            assert self.headers.get("Authorization") is None
+            self.send_response(403 if response == "download-failure" else 200)
+            self.end_headers()
+            self.wfile.write(
+                token.encode() if response == "download-failure" else content
+            )
+
+    def run(command, **kwargs):
+        calls.append(command)
+        assert Path(command[0]).stem != "gh"
+        assert all(token not in value for value in kwargs["env"].values())
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Assets)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    destination = tmp_path / "destination"
+    try:
+        arguments = (
+            f"http://127.0.0.1:{server.server_port}/recipes.tar.gz",
+            "0" * 64 if response == "wrong-checksum" else checksum,
+            destination,
+        )
+        if response == "success":
+            result = preparation.extract_recipe_archive(
+                *arguments, conan_version="2.34.0", environ=environment
+            )
+            assert result == destination
+            assert (result / "recipes" / "sdk" / "conanfile.py").read_bytes() == (
+                recipe_source("sdk")
+            )
+        else:
+            with pytest.raises(AshibaError) as caught:
+                preparation.extract_recipe_archive(
+                    *arguments, conan_version="2.34.0", environ=environment
+                )
+            assert caught.value.operation == (
+                "verify recipe archive"
+                if response == "wrong-checksum"
+                else "fetch recipe archive"
+            )
+            assert caught.value.next_action
+            assert token not in "".join(traceback.format_exception(caught.value))
+            assert not list(destination.rglob("*"))
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert requests == ["/recipes.tar.gz"]
+    assert [command[1] for command in calls] == ["--version", "source"]
+    assert environment == before
+    output = capsys.readouterr()
+    assert token not in output.out + output.err
+    assert not list(tmp_path.rglob("source_credentials.json"))
+    assert all(
+        token.encode() not in path.read_bytes()
+        for path in tmp_path.rglob("*")
+        if path.is_file()
+    )
+    assert not list(tmp_path.glob(".recipes-*"))
+
+
+@pytest.mark.req("SP-ASHIBA-010")
+@pytest.mark.req("SP-ASHIBA-035")
+@pytest.mark.parametrize(
+    "explicit_environment", [False, True], ids=["default", "passed"]
+)
+def test_extract_recipe_archive_authentication_failures_leave_no_tokens_or_files(
+    tmp_path, conan, monkeypatch, capsys, explicit_environment
+):
+    """Authentication uses the caller's credentials and removes all staging files."""
+    token = "fixture-only-extraction-auth-token"
+    environment = {**conan.environment, "GH_TOKEN": token}
+    if not explicit_environment:
+        monkeypatch.setenv("CONAN_HOME", environment["CONAN_HOME"])
+        monkeypatch.setenv("GH_TOKEN", token)
+    real_run = subprocess.run
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if Path(command[0]).stem == "gh":
+            assert kwargs["env"]["GH_TOKEN"] == token
+            return subprocess.CompletedProcess(command, 1, token, token)
+        assert all(token not in value for value in kwargs["env"].values())
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    destination = tmp_path / "destination"
+    with pytest.raises(AshibaError) as caught:
+        preparation.extract_recipe_archive(
+            "https://api.github.com/repos/example/fixture/releases/assets/123",
+            "0" * 64,
+            destination,
+            conan_version="2.34.0",
+            environ=environment if explicit_environment else None,
+        )
+    assert caught.value.operation == "fetch recipe archive"
+    assert caught.value.next_action
+    assert token not in "".join(traceback.format_exception(caught.value))
+    assert [command[1:] for command in calls] == [["--version"], ["auth", "token"]]
+    assert not list(destination.rglob("*"))
+    assert not list(tmp_path.rglob("source_credentials.json"))
+    assert not list(tmp_path.glob(".recipes-*"))
+    assert all(
+        token.encode() not in path.read_bytes()
+        for path in tmp_path.rglob("*")
+        if path.is_file()
+    )
+    output = capsys.readouterr()
+    assert token not in output.out + output.err
 
 
 @pytest.mark.req("SP-ASHIBA-008")

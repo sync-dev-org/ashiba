@@ -454,9 +454,10 @@ class Block(importlib.abc.MetaPathFinder):
         if fullname.startswith("scikit_build_core"):
             raise ModuleNotFoundError(fullname, name="scikit_build_core")
 sys.meta_path.insert(0, Block())
-from ashiba.build import prepare, Backend
+from ashiba.build import prepare, extract_recipe_archive, Backend
 from ashiba.errors import AshibaError
 assert callable(prepare)
+assert callable(extract_recipe_archive)
 try:
     Backend().get_requires_for_build_wheel()
 except AshibaError as error:

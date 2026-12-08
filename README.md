@@ -171,6 +171,43 @@ finally:
 `toolchain` skips Conan operations. The consumer owns the alternate backend's
 hooks, environment scope, and conversion of preparation results to its inputs.
 
+### Extract recipes for product-specific work
+
+Available since ashiba 0.2.0, `extract_recipe_archive` downloads or reads a recipe
+archive, verifies its declared SHA-256, and extracts it into a directory owned by
+the caller. Use it when product-specific work needs recipes outside the consumer's
+locked dependency graph:
+
+```python
+import json
+from pathlib import Path
+
+from ashiba.build import extract_recipe_archive
+
+declaration = json.loads(Path("recipes.json").read_text(encoding="utf-8"))
+tree = extract_recipe_archive(
+    declaration["location"],
+    declaration["sha256"],
+    Path("build/sdk-recipes"),
+    conan_version="2.34.0",
+)
+recipe = tree / "recipes" / "product-sdk"
+# Inspect or edit this recipe, then export it using the consumer's Conan command.
+```
+
+`location` accepts an HTTP(S) URL or a local path (`str` or `Path`). Local paths
+are relative to the current working directory; resolve paths from declarations
+stored elsewhere relative to the declaration file before calling. Pass the
+consumer's pinned Conan version and, optionally, an `environ` mapping. GitHub
+Release asset API URLs use the same `gh` authentication as `prepare`.
+
+The destination must be absent or an empty directory. A checksum mismatch leaves
+it without extracted files, and an occupied destination is rejected before any
+download or write. The returned value is the destination `Path`, containing the
+archive's `recipes/<name>/` tree. The caller controls its lifetime, edits, and
+exports. This operation leaves lock and profile checks to the caller; `prepare`
+continues to verify locked revisions and export recipes for normal builds.
+
 ## Configuration
 
 Python projects use `[tool.ashiba]` in `pyproject.toml`. C++ projects without a

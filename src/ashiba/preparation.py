@@ -15,7 +15,7 @@ from ashiba.errors import AshibaError
 from ashiba.gateway import Conan, build_environment, checked_conan
 from ashiba.settings import Settings
 
-__all__ = ["prepare", "PreparationResult"]
+__all__ = ["prepare", "PreparationResult", "extract_recipe_archive"]
 
 
 @dataclass(frozen=True)
@@ -32,6 +32,82 @@ class PreparationResult:
     recipe_folders: Mapping[str, Path] = field(
         default_factory=lambda: MappingProxyType({})
     )
+
+
+def extract_recipe_archive(
+    location: str | Path,
+    sha256: str,
+    destination: Path,
+    *,
+    conan_version: str,
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    """Verify and extract recipes into a caller-owned, absent or empty directory.
+
+    Local paths are relative to the current directory. HTTP(S) locations use
+    the same download authentication as prepare. The returned destination keeps
+    the archive's recipes/<name>/ tree for the caller to inspect, edit or export;
+    this operation neither reads a consumer lock nor exports recipes.
+    """
+    try:
+        if destination.exists() and (
+            not destination.is_dir() or any(destination.iterdir())
+        ):
+            raise AshibaError(
+                "prepare recipe destination",
+                "recipe archive destination is not an empty directory",
+                "choose an absent or empty destination directory",
+            )
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(
+            prefix=".recipes-", dir=destination.parent
+        ) as temporary:
+            stage = Path(temporary)
+            conan = checked_conan(conan_version, stage, environ=environ)
+            _extract_recipe_archive(
+                location, sha256, destination, conan, stage=stage, environ=environ
+            )
+    except OSError:
+        raise AshibaError(
+            "extract recipe archive",
+            "cannot read the archive or write the destination directory",
+            "make the archive readable and the destination directory writable",
+        ) from None
+    return destination
+
+
+def _extract_recipe_archive(
+    location: str | Path,
+    sha256: str,
+    destination: Path,
+    conan: Conan,
+    *,
+    stage: Path,
+    environ: Mapping[str, str] | None,
+) -> None:
+    archive = (
+        conan.fetch_archive(location, stage / "archive.tar.gz", environ=environ)
+        if isinstance(location, str) and location.startswith(("https://", "http://"))
+        else Path(location)
+    )
+    with archive.open("rb") as source:
+        observed = hashlib.file_digest(source, "sha256").hexdigest()
+    if observed != sha256.lower():
+        raise AshibaError(
+            "verify recipe archive",
+            "archive SHA-256 differs from recipes.sha256",
+            "check the declared archive location and recorded SHA-256",
+        )
+    try:
+        with tarfile.open(archive) as package:
+            destination.mkdir(parents=True, exist_ok=True)
+            package.extractall(destination, filter="data")
+    except (tarfile.TarError, OSError, ValueError):
+        raise AshibaError(
+            "extract recipe archive",
+            "cannot extract the verified recipe archive",
+            "provide a readable tar archive with recipes/<name>/conanfile.py",
+        ) from None
 
 
 def _graph_arguments(settings: Settings) -> tuple[str, ...]:
@@ -283,32 +359,15 @@ def _export_recipes(
             prefix=".recipes-", dir=settings.output
         ) as temporary:
             stage = Path(temporary)
-            location = settings.recipes.location
-            archive = (
-                location
-                if isinstance(location, Path)
-                else conan.fetch_archive(
-                    location, stage / "archive.tar.gz", environ=environ
-                )
-            )
-            with archive.open("rb") as source:
-                observed = hashlib.file_digest(source, "sha256").hexdigest()
-            if observed != settings.recipes.sha256:
-                raise AshibaError(
-                    "verify recipe archive",
-                    "archive SHA-256 differs from recipes.sha256",
-                    "check the declared archive location and recorded SHA-256",
-                )
             unpacked = stage / "unpacked"
-            try:
-                with tarfile.open(archive) as package:
-                    package.extractall(unpacked, filter="data")
-            except (tarfile.TarError, OSError, ValueError):
-                raise AshibaError(
-                    "extract recipe archive",
-                    "cannot extract the verified recipe archive",
-                    "provide a readable tar archive with recipes/<name>/conanfile.py",
-                ) from None
+            _extract_recipe_archive(
+                settings.recipes.location,
+                settings.recipes.sha256,
+                unpacked,
+                conan,
+                stage=stage,
+                environ=environ,
+            )
             for reference in missing:
                 name = reference.split("/", 1)[0]
                 folder = unpacked / "recipes" / name
