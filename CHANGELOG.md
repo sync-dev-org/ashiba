@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.1
+
+Bug fix. There are no breaking changes or migrations.
+
+- The requirement hooks (`get_requires_for_build_wheel`,
+  `get_requires_for_build_editable`, and `get_requires_for_build_sdist`) no
+  longer return the PyPI `cmake` and `ninja` packages when the caller sets
+  `SKBUILD_WHEEL_CMAKE` or `SKBUILD_SDIST_CMAKE` to `true`. The hooks restore
+  the caller's environment variables afterwards.
+
 ## 0.1.0
 
 First release. There are no breaking changes or migrations from an earlier
@@ -16,4 +26,4 @@ version.
   build environments on Linux x86_64 and Windows x86_64 with Python 3.12+.
 - Build reproducible SDK archives and generate stubs with scoped Windows DLL
   directory registrations.
-- Distribute ashiba under the MIT license as a wheel and source distribution.
+- Distribute ashiba under the MIT license as a wheel.

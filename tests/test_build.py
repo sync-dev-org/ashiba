@@ -189,6 +189,54 @@ def test_requirements_do_not_prepare_or_request_python_native_tools(
     assert_environment_restored(previous)
 
 
+@pytest.mark.req("SP-ASHIBA-015")
+@pytest.mark.req("SP-ASHIBA-011")
+@pytest.mark.parametrize("name", ["wheel", "editable", "sdist"])
+@pytest.mark.parametrize("variable", ["SKBUILD_WHEEL_CMAKE", "SKBUILD_SDIST_CMAKE"])
+def test_requirements_ignore_native_tool_environment_and_restore_caller(
+    project, monkeypatch, name, variable
+):
+    """Caller CMake flags cannot add native tools or change the caller environment."""
+    for key in (
+        "SKBUILD_WHEEL_CMAKE",
+        "SKBUILD_SDIST_CMAKE",
+        "CMAKE_EXECUTABLE",
+        "CMAKE_MAKE_PROGRAM",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv(variable, "true")
+    monkeypatch.setenv("CMAKE_GENERATOR", "Ninja")
+    settings = {
+        "cmake.version": ">=999",
+        "ninja.version": ">=999",
+        "build.requires": ["wrapper-helper>=2"],
+    }
+    previous = dict(os.environ)
+    requirements = getattr(build, "get_requires_for_build_" + name)(settings)
+    assert_environment_restored(previous)
+    assert requirements == ["wrapper-helper>=2"]
+
+
+@pytest.mark.req("SP-ASHIBA-011")
+@pytest.mark.parametrize("name", ["wheel", "editable", "sdist"])
+@pytest.mark.parametrize("value", [None, "false", "true"])
+def test_requirements_backend_failure_restores_native_tool_environment(
+    project, monkeypatch, name, value
+):
+    """A real backend failure restores both caller flags, including absent values."""
+    for variable in ("SKBUILD_WHEEL_CMAKE", "SKBUILD_SDIST_CMAKE"):
+        if value is None:
+            monkeypatch.delenv(variable, raising=False)
+        else:
+            monkeypatch.setenv(variable, value)
+    previous = dict(os.environ)
+    with pytest.raises(KeyError, match="fixture_missing_build_requirement"):
+        getattr(build, "get_requires_for_build_" + name)(
+            {"build.requires": ["{fixture_missing_build_requirement}"]}
+        )
+    assert_environment_restored(previous)
+
+
 @pytest.mark.req("SP-ASHIBA-005")
 @pytest.mark.req("SP-ASHIBA-011")
 @pytest.mark.req("SP-ASHIBA-015")

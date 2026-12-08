@@ -90,6 +90,8 @@ class Backend:
         config = _config(config_settings)
         config.update({"wheel.cmake": "false", "sdist.cmake": "false"})
         with _environment():
+            # scikit-build-core reads environment values before config settings.
+            os.environ.update(SKBUILD_WHEEL_CMAKE="false", SKBUILD_SDIST_CMAKE="false")
             return getattr(_delegate(), hook)(config)
 
     def get_requires_for_build_wheel(self, config_settings=None):
