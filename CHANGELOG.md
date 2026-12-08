@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.0
+
+New feature with a breaking change. Migration is required for consumers that
+declare `binaries`.
+
+- Require `catalog-sha256` in binary restoration declarations and pass it to
+  the pinned importer to verify the catalog before restoring binaries.
+- When upgrading to 0.3.0, add the catalog's 64-digit hexadecimal SHA-256 digest
+  as `catalog-sha256` in `[tool.ashiba.binaries]`, `[binaries]`, or the external
+  JSON/TOML declaration file. Missing or malformed digests stop preparation;
+  catalog verification failures stop restoration before `conan install` and
+  CMake configuration.
+
 ## 0.2.0
 
 New feature. There are no breaking changes or migrations.

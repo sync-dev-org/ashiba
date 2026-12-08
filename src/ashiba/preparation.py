@@ -235,6 +235,7 @@ def prepare(
                 settings.output,
                 repository=settings.binaries.repository,
                 catalog_tag=settings.binaries.catalog_tag,
+                catalog_sha256=settings.binaries.catalog_sha256,
                 tool_commit=settings.binaries.tool_commit,
                 baseline=settings.baseline,
                 environ=environment,

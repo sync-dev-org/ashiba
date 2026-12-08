@@ -16,7 +16,7 @@ requirements and put the wrapper on `backend-path`:
 
 ```toml
 [build-system]
-requires = ["ashiba==0.1.0", "conan==2.34.0", "scikit-build-core>=1.1,<2"]
+requires = ["ashiba==0.3.0", "conan==2.34.0", "scikit-build-core>=1.1,<2"]
 build-backend = "backend"
 backend-path = ["_build"]
 
@@ -306,11 +306,27 @@ The `binaries` declaration has these required keys:
 | --- | --- |
 | `repository` | GitHub repository in `owner/repository` form containing the binary catalog and restoration tool. |
 | `catalog-tag` | Tag identifying the binary catalog. |
+| `catalog-sha256` | Required 64-digit hexadecimal SHA-256 digest of the catalog. Uppercase digits are normalized to lowercase. |
 | `tool-commit` | Full lowercase 40-digit Git commit containing `tools/binary_cache.py`. |
 
 Use `[tool.ashiba.binaries]`, `[binaries]`, or a path such as
-`binaries = "inputs/binaries.json"`. An external file contains the three keys
-directly. The pinned tool supplies the `restore` command and a schema-1 report
+`binaries = "inputs/binaries.json"`. For example:
+
+```toml
+[tool.ashiba.binaries]
+repository = "example/dependencies"
+catalog-tag = "binary-v1"
+catalog-sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+tool-commit = "0123456789abcdef0123456789abcdef01234567"
+```
+
+An external file contains the four keys directly, without a table header.
+Replace the example digest with the SHA-256 of your catalog. The pinned tool
+verifies the catalog against this digest before restoring any binaries. A missing
+or malformed digest is a settings error; a catalog mismatch stops preparation
+before `conan install` or CMake configuration.
+
+The pinned tool supplies the `restore` command and a schema-1 report
 with `restored` and `misses` lists. Supply the accepted `baseline` file as well;
 restoration runs when both the binary declaration and baseline are present.
 The result is recorded in `output/restore.json`.
@@ -350,7 +366,7 @@ request Conan user presets in the source directory, explicitly set
 Install the tools for a standalone C++ project, then prepare its `ashiba.toml`:
 
 ```sh
-uv tool install ashiba==0.1.0
+uv tool install ashiba==0.3.0
 uv tool install conan==2.34.0
 ashiba prepare . --purpose cpp --stage all
 ```

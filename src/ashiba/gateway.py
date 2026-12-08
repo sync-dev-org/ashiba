@@ -158,6 +158,7 @@ class Conan:
         *,
         repository: str,
         catalog_tag: str,
+        catalog_sha256: str,
         tool_commit: str,
         baseline: Path,
         environ: Mapping[str, str] | None = None,
@@ -168,8 +169,8 @@ class Conan:
         The importer and its Conan children receive no token environment variables.
         """
         action = (
-            "check binaries.repository, catalog-tag, tool-commit, baseline and "
-            "gh authentication; retry ashiba prepare"
+            "check binaries.repository, catalog-tag, catalog-sha256, tool-commit, "
+            "baseline and gh authentication; retry ashiba prepare"
         )
         if not re.fullmatch(
             r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository
@@ -177,6 +178,8 @@ class Conan:
             raise AshibaError(
                 "fetch binary tool", "repository or full tool commit is invalid", action
             )
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", catalog_sha256):
+            raise AshibaError("fetch binary tool", "catalog SHA-256 is invalid", action)
         try:
             with tempfile.TemporaryDirectory(
                 prefix=".binary-download-", dir=output
@@ -242,6 +245,8 @@ class Conan:
                         str(baseline),
                         "--catalog-tag",
                         catalog_tag,
+                        "--catalog-sha256",
+                        catalog_sha256.lower(),
                         "--tool-commit",
                         tool_commit,
                         "--",

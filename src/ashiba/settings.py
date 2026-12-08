@@ -69,11 +69,12 @@ class RecipeArchive:
 
 @dataclass(frozen=True)
 class BinaryRestore:
-    """The consumer's binary catalog and the tool revision that reads it."""
+    """The consumer's binary catalog, its checksum, and the tool revision."""
 
     repository: str
     catalog_tag: str
     tool_commit: str
+    catalog_sha256: str
 
 
 @dataclass(frozen=True)
@@ -426,9 +427,21 @@ def _binaries(value: object, root: Path) -> BinaryRestore | None:
     if value is None:
         return None
     declaration, _ = _declaration(value, root, "binaries")
-    _known_keys(declaration, {"repository", "catalog-tag", "tool-commit"})
+    _known_keys(
+        declaration, {"repository", "catalog-tag", "tool-commit", "catalog-sha256"}
+    )
+    repository = _text(declaration, "repository")
+    catalog_tag = _text(declaration, "catalog-tag")
+    tool_commit = _text(declaration, "tool-commit")
+    checksum = _text(declaration, "catalog-sha256")
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", checksum):
+        _fail(
+            "binaries.catalog-sha256 must be a SHA-256 hex digest",
+            "record the catalog's SHA-256 digest",
+        )
     return BinaryRestore(
-        repository=_text(declaration, "repository"),
-        catalog_tag=_text(declaration, "catalog-tag"),
-        tool_commit=_text(declaration, "tool-commit"),
+        repository=repository,
+        catalog_tag=catalog_tag,
+        tool_commit=tool_commit,
+        catalog_sha256=checksum.lower(),
     )

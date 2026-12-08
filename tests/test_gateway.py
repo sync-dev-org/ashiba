@@ -34,6 +34,78 @@ def test_checked_conan_accepts_the_consumers_exact_cli_version(tmp_path, environ
     assert environment == before
 
 
+@pytest.mark.req("SP-ASHIBA-036")
+@pytest.mark.parametrize("checksum", ["ab" * 32, "AB" * 32])
+def test_binary_importer_receives_the_normalized_catalog_checksum(
+    tmp_path, environment, monkeypatch, checksum
+):
+    """The fetched importer receives the declared digest as --catalog-sha256."""
+    output = tmp_path / "out"
+    conan = gateway.checked_conan(VERSION, output, environ=environment)
+    output.mkdir(exist_ok=True)
+    real_run = subprocess.run
+
+    def run(command, **kwargs):
+        if command[:3] == ["gh", "auth", "token"]:
+            return subprocess.CompletedProcess(command, 0, "fixture-token", "")
+        if command[:2] == ["gh", "api"]:
+            return subprocess.CompletedProcess(
+                command,
+                0,
+                "import json, sys\n"
+                "digest = sys.argv[sys.argv.index('--catalog-sha256') + 1]\n"
+                "print(json.dumps({'schema': 1, 'restored': [], 'misses': [], "
+                "'catalog_sha256': digest}))\n",
+                "",
+            )
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(gateway.subprocess, "run", run)
+    report = conan.restore_binaries(
+        (),
+        output,
+        repository="example/dependencies",
+        catalog_tag="binary-v1",
+        catalog_sha256=checksum,
+        tool_commit="a" * 40,
+        baseline=tmp_path / "baseline.json",
+        environ=environment,
+    )
+    assert report["catalog_sha256"] == "ab" * 32
+
+
+@pytest.mark.req("SP-ASHIBA-036")
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.parametrize("checksum", ["", "a" * 63, "a" * 65, "g" * 64])
+def test_invalid_catalog_checksums_stop_before_fetching_the_importer(
+    tmp_path, environment, monkeypatch, checksum
+):
+    """Direct binary restoration rejects a malformed digest before authentication."""
+    conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        pytest.fail("invalid catalog digests must stop before starting a process")
+
+    monkeypatch.setattr(gateway.subprocess, "run", run)
+    with pytest.raises(AshibaError) as caught:
+        conan.restore_binaries(
+            (),
+            tmp_path / "out",
+            repository="example/dependencies",
+            catalog_tag="binary-v1",
+            catalog_sha256=checksum,
+            tool_commit="a" * 40,
+            baseline=tmp_path / "baseline.json",
+            environ=environment,
+        )
+    assert caught.value.operation == "fetch binary tool"
+    assert "catalog" in caught.value.reason
+    assert "catalog-sha256" in caught.value.next_action
+    assert not calls
+
+
 @pytest.mark.req("SP-ASHIBA-007")
 @pytest.mark.parametrize("missing", [False, True], ids=["wrong-version", "missing-cli"])
 def test_unavailable_cli_shows_the_pinned_install_command_before_fetching(

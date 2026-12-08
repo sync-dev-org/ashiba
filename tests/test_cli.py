@@ -219,6 +219,9 @@ def binary_source(project, monkeypatch):
         + 'tool-commit = "'
         + "a" * 40
         + '"\n'
+        + 'catalog-sha256 = "'
+        + "a" * 64
+        + '"\n'
     )
     token = "cli-fixture-secret"
     monkeypatch.setenv("GH_TOKEN", token)

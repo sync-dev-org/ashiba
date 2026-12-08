@@ -1,5 +1,6 @@
 """Consumer wrappers prepare native dependencies once before the wheel backend."""
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -280,6 +281,65 @@ def test_native_build_uses_one_install_and_restores_environment(
             assert any(n.endswith(".so") for n in wheel.namelist())
     assert_environment_restored(previous)
     assert not (native_project / "CMakeUserPresets.json").exists()
+
+
+@pytest.mark.req("SP-ASHIBA-036")
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.parametrize("hook", ["build_wheel", "build_editable"])
+def test_catalog_verification_failure_never_reaches_install_or_cmake(
+    native_project, tmp_path, monkeypatch, hook
+):
+    """A rejected catalog stops the build before Conan install or backend dispatch."""
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text('{"schema": 1, "packages": []}')
+    checksum = hashlib.sha256(catalog.read_bytes()).hexdigest()
+    catalog.write_text('{"schema": 1, "packages": ["changed"]}')
+    (native_project / "baseline.json").write_text('{"host": [], "build": []}')
+    config = native_project / "pyproject.toml"
+    with config.open("a") as destination:
+        destination.write(
+            'baseline = "baseline.json"\n'
+            '[tool.ashiba.binaries]\nrepository = "example/dependencies"\n'
+            f'catalog-tag = "binary-v1"\ncatalog-sha256 = "{checksum}"\n'
+            f'tool-commit = "{"a" * 40}"\n'
+        )
+    real_run = subprocess.run
+    real_hook = getattr(delegate, hook)
+    calls, backend_calls = [], []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if command[:3] == ["gh", "auth", "token"]:
+            return subprocess.CompletedProcess(command, 0, "fixture-token", "")
+        if command[:2] == ["gh", "api"]:
+            return subprocess.CompletedProcess(
+                command,
+                0,
+                "import hashlib, json, sys\nfrom pathlib import Path\n"
+                "expected = sys.argv[sys.argv.index('--catalog-sha256') + 1]\n"
+                f"catalog = Path({str(catalog)!r})\n"
+                "if hashlib.sha256(catalog.read_bytes()).hexdigest() != expected:\n"
+                "    sys.exit('catalog SHA-256 mismatch')\n"
+                "print(json.dumps({'schema': 1, 'restored': [], 'misses': []}))\n",
+                "",
+            )
+        return real_run(command, **kwargs)
+
+    def observe_backend(*args, **kwargs):
+        backend_calls.append(hook)
+        return real_hook(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(delegate, hook, observe_backend)
+    with pytest.raises(AshibaError) as caught:
+        getattr(build, hook)(str(tmp_path / "dist"))
+    assert caught.value.operation == "restore dependency binaries"
+    assert "catalog-sha256" in caught.value.next_action
+    (restore,) = [c for c in calls if c[2:3] == ["restore"]]
+    assert restore[restore.index("--catalog-sha256") + 1] == checksum
+    assert not any(c[1:2] == ["install"] for c in calls)
+    assert not any(Path(c[0]).stem == "cmake" for c in calls)
+    assert not backend_calls
 
 
 @pytest.mark.req("SP-ASHIBA-011")

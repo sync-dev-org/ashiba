@@ -660,7 +660,9 @@ def test_missing_tools_stop_before_install_instead_of_building_from_source(
             settings,
             stage="install",
             baseline=baseline,
-            binaries=BinaryRestore("example/dependencies", "binary-v1", "a" * 40),
+            binaries=BinaryRestore(
+                "example/dependencies", "binary-v1", "a" * 40, catalog_sha256="b" * 64
+            ),
         )
     subprocess.run(
         ["conan", "remove", f"{tool}/1.0:*", "-c"],
@@ -729,10 +731,16 @@ def binary_job(native_project, tmp_path, monkeypatch):
     )
     baseline = tmp_path / "baseline.json"
     baseline.write_text('{"host": [], "build": []}')
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text('{"schema": 1, "packages": []}')
+    checksum = hashlib.sha256(catalog.read_bytes()).hexdigest()
+    restored = tmp_path / "restore-started"
     settings = replace(
         settings,
         baseline=baseline,
-        binaries=BinaryRestore("example/dependencies", "binary-v1", "a" * 40),
+        binaries=BinaryRestore(
+            "example/dependencies", "binary-v1", "a" * 40, catalog_sha256=checksum
+        ),
         package_storage=Path(env["CONAN_HOME"]) / "p",
         options={"dependency/*:variant": "a"},
         conf={"tools.build:skip_test": "True"},
@@ -745,17 +753,25 @@ def binary_job(native_project, tmp_path, monkeypatch):
         "credentials": [],
         "graphs": [],
         "installed_dependencies": [],
+        "catalog": catalog,
+        "restored": restored,
     }
     real_run = subprocess.run
-    # No real catalog is needed at this boundary: catalog selection belongs to
-    # the pinned tool. This small fetched program restores an actual Conan archive.
+    # Catalog selection belongs to the pinned tool. This fetched fixture verifies
+    # a local catalog before restoring an actual Conan archive.
     script = (
-        "import json, os, subprocess, sys\n"
+        "import hashlib, json, os, subprocess, sys\n"
+        "from pathlib import Path\n"
         "a = sys.argv\n"
+        "expected = a[a.index('--catalog-sha256') + 1]\n"
+        f"catalog = Path({str(catalog)!r})\n"
+        "if hashlib.sha256(catalog.read_bytes()).hexdigest() != expected:\n"
+        "    sys.exit('catalog SHA-256 mismatch')\n"
         "assert 'GH_TOKEN' not in os.environ and 'GIT_WORK_TREE' not in os.environ\n"
         "home = a[a.index('--conan-home') + 1]\n"
         "assert os.environ['CONAN_HOME'] == home\n"
         "exe = a[a.index('--conan') + 1]\n"
+        f"Path({str(restored)!r}).touch()\n"
         "subprocess.run([exe, 'cache', 'restore', "
         + repr(str(archive))
         + "], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
@@ -807,6 +823,7 @@ def binary_job(native_project, tmp_path, monkeypatch):
 
 
 @pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.req("SP-ASHIBA-036")
 @pytest.mark.req("SP-ASHIBA-032")
 @pytest.mark.req("SP-ASHIBA-033")
 @pytest.mark.parametrize("staged", [False, True])
@@ -834,6 +851,12 @@ def test_binary_restore_and_install_share_inputs_and_reuse_archived_packages(
     else:
         result = preparation.prepare(settings, environ=env)
     assert len(state["graphs"]) == 1
+    assert state["restored"].is_file()
+    (restore,) = [c for c in state["calls"] if c[2:3] == ["restore"]]
+    assert (
+        restore[restore.index("--catalog-sha256") + 1]
+        == settings.binaries.catalog_sha256
+    )
     assert state["installed_dependencies"] == ["Cache"]
     (install,) = [c for c in state["calls"] if c[1:2] == ["install"]]
     assert install[2 : install.index("--output-folder")] == state["graphs"][0]
@@ -870,6 +893,23 @@ def test_binary_failures_stop_install_and_erase_credentials(
     assert token not in captured.out + captured.err
 
 
+@pytest.mark.req("SP-ASHIBA-036")
+@pytest.mark.req("SP-ASHIBA-012")
+def test_catalog_checksum_mismatch_stops_before_restoration_and_install(binary_job):
+    """A changed catalog stops cache restoration, install and toolchain creation."""
+    settings, env, state, _ = binary_job
+    state["catalog"].write_text('{"schema": 1, "packages": ["changed"]}')
+    with pytest.raises(AshibaError) as caught:
+        preparation.prepare(settings, environ=env)
+    assert caught.value.operation == "restore dependency binaries"
+    assert "catalog-sha256" in caught.value.next_action
+    assert not state["restored"].exists()
+    assert not any(c[1:2] == ["install"] for c in state["calls"])
+    assert not list(settings.output.rglob("conan_toolchain.cmake"))
+    assert not (settings.output / "restore.json").exists()
+    assert not any(p.exists() for p in state["credentials"])
+
+
 @pytest.mark.req("SP-ASHIBA-009")
 @pytest.mark.req("SP-ASHIBA-033")
 def test_offline_and_install_stages_reuse_prepared_cache_without_authentication(
@@ -886,7 +926,9 @@ def test_offline_and_install_stages_reuse_prepared_cache_without_authentication(
         recipes=RecipeArchive(
             "https://example.invalid/private.tgz", "0" * 64, ("absent",)
         ),
-        binaries=BinaryRestore("example/dependencies", "unused", "a" * 40),
+        binaries=BinaryRestore(
+            "example/dependencies", "unused", "a" * 40, catalog_sha256="b" * 64
+        ),
     )
     for mode in ("offline", "development"):
         result = preparation.prepare(
@@ -1040,7 +1082,9 @@ def test_development_without_a_baseline_skips_declared_binary_archives(
     settings = replace(
         settings,
         stage=stage,
-        binaries=BinaryRestore("example/dependencies", "binary-v1", "a" * 40),
+        binaries=BinaryRestore(
+            "example/dependencies", "binary-v1", "a" * 40, catalog_sha256="b" * 64
+        ),
     )
     calls = observe_processes(monkeypatch)
     result = preparation.prepare(settings, environ=env)
@@ -1066,7 +1110,9 @@ def test_release_requires_binary_archive_inputs_before_starting_conan(
         mode="release",
         binaries=None
         if missing in ("binaries", "both")
-        else BinaryRestore("example/dependencies", "binary-v1", "a" * 40),
+        else BinaryRestore(
+            "example/dependencies", "binary-v1", "a" * 40, catalog_sha256="b" * 64
+        ),
         baseline=None if missing in ("baseline", "both") else baseline,
     )
     calls = observe_processes(monkeypatch)

@@ -1,6 +1,7 @@
 """Read consumer inputs through the settings module's public interface."""
 
 import json
+import subprocess
 
 import pytest
 
@@ -29,6 +30,84 @@ output = "out"
         config = root / "ashiba.toml"
         config.write_text('conan-version = "2.15.1"\n' + common + extra)
     return config
+
+
+def write_binary_project(root, source, checksum):
+    declaration = {
+        "repository": "example/dependencies",
+        "catalog-tag": "binary-v1",
+        "tool-commit": "a" * 40,
+    }
+    if checksum is not None:
+        declaration["catalog-sha256"] = checksum
+    table = "\n".join(
+        f"{key} = {json.dumps(value)}" for key, value in declaration.items()
+    )
+    if source.startswith("external-"):
+        suffix = source.removeprefix("external-")
+        file = root / f"binaries.{suffix}"
+        file.write_text(json.dumps(declaration) if suffix == "json" else table)
+        return write_project(root, extra=f'binaries = "{file.name}"\n')
+    header = "tool.ashiba.binaries" if source == "pyproject" else "binaries"
+    return write_project(
+        root, python=source == "pyproject", extra=f"[{header}]\n{table}\n"
+    )
+
+
+@pytest.mark.req("SP-ASHIBA-036")
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.parametrize(
+    "source", ["pyproject", "standalone", "external-json", "external-toml"]
+)
+@pytest.mark.parametrize("checksum", ["ab" * 32, "AB" * 32])
+def test_binary_catalog_checksum_is_read_and_normalized_in_each_declaration(
+    tmp_path, source, checksum
+):
+    """Each declaration location supplies the catalog digest in lowercase."""
+    write_binary_project(tmp_path, source, checksum)
+    settings = load_settings(tmp_path, environ={})
+    assert settings.binaries.catalog_sha256 == "ab" * 32
+
+
+@pytest.mark.req("SP-ASHIBA-036")
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.parametrize(
+    "source", ["pyproject", "standalone", "external-json", "external-toml"]
+)
+@pytest.mark.parametrize(
+    "checksum",
+    [None, "", "a" * 63, "a" * 65, "g" * 64, " " + "a" * 64, 42, True, ["a"]],
+    ids=[
+        "missing",
+        "empty",
+        "short",
+        "long",
+        "nonhex",
+        "whitespace",
+        "number",
+        "boolean",
+        "list",
+    ],
+)
+def test_invalid_binary_catalog_checksums_stop_before_any_process(
+    tmp_path, source, checksum, monkeypatch
+):
+    """Missing or malformed catalog digests stop before Conan or gh starts."""
+    write_binary_project(tmp_path, source, checksum)
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        pytest.fail("invalid settings must stop before starting a process")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(SettingsError) as caught:
+        load_settings(tmp_path, environ={})
+    assert "catalog-sha256" in caught.value.reason
+    assert "unknown setting" not in caught.value.reason
+    assert caught.value.operation == "read settings"
+    assert caught.value.next_action
+    assert not calls
 
 
 @pytest.mark.req("SP-ASHIBA-014")
@@ -150,6 +229,7 @@ def test_external_recipe_and_binary_declarations_use_their_own_directory(
         "repository": "example/dependencies",
         "catalog-tag": "binary-v1",
         "tool-commit": "abc123",
+        "catalog-sha256": "a" * 64,
     }
     for name, data in (("recipes", recipe), ("binaries", binary)):
         file = declarations / (name + suffix)
@@ -189,6 +269,7 @@ names = ["sdk"]
 repository = "example/dependencies"
 catalog-tag = "v1"
 tool-commit = "abc123"
+catalog-sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 """,
     )
     settings = load_settings(tmp_path, environ={})
