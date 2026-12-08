@@ -1,7 +1,10 @@
 """Conan operations use isolated caches and erase download credentials."""
 
+import fnmatch
 import json
+import ntpath
 import os
+import posixpath
 import re
 import stat
 import subprocess
@@ -10,6 +13,7 @@ import threading
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -481,6 +485,91 @@ def test_default_conan_home_remote_changes_are_announced(tmp_path, environment, 
     assert "remote" in output and str(tmp_path / ".conan2") in output
 
 
+@pytest.mark.req("SP-ASHIBA-037")
+@pytest.mark.req("SP-ASHIBA-019")
+@pytest.mark.req("SP-ASHIBA-009")
+@pytest.mark.parametrize(
+    ("declared", "other", "disabled", "windows"),
+    [
+        (("team*",), "team-extra", True, False),
+        (("team?",), None, False, False),
+        (("team[",), None, False, False),
+        (("team]",), None, False, False),
+        (("team",), "TEAM", False, False),
+        (("team/dev",), "team\\dev", False, False),
+        (("team",), "TEAM", True, True),
+        (("TEAM", "team"), None, False, True),
+    ],
+)
+def test_exact_remote_selection_preserves_registration_and_binary_policy(
+    tmp_path, environment, monkeypatch, declared, other, disabled, windows
+):
+    """Only enabled matches matter; overlapping declarations may select their union."""
+    conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
+    names = ("conancenter", *((other,) if other else ()), *declared)
+    for i, name in enumerate(names):
+        directory = tmp_path / f"index-{i}"
+        (directory / "recipes").mkdir(parents=True)
+        subprocess.run(
+            [conan.executable, "remote", "add", "--force", "--", name, str(directory)],
+            env=conan.environment,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        if disabled and name == other:
+            # Disable the other name before registering its case-sensitive peer;
+            # Conan's disable command also uses platform-normalized patterns.
+            subprocess.run(
+                [conan.executable, "remote", "disable", "--", name],
+                env=conan.environment,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+    registrations = Path(environment["CONAN_HOME"]) / "remotes.json"
+    before = json.loads(registrations.read_text())
+    calls = []
+    real_run = subprocess.run
+
+    def run(command, **kwargs):
+        calls.append(command)
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    for allow in (False, True):
+        calls.clear()
+        with monkeypatch.context() as matching:
+            matching.setattr(
+                fnmatch,
+                "os",
+                SimpleNamespace(
+                    path=SimpleNamespace(
+                        normcase=ntpath.normcase if windows else posixpath.normcase
+                    )
+                ),
+            )
+            conan.configure_cache(
+                tmp_path / "packages", remote_binaries=allow, remotes=declared
+            )
+        assert sum(c[1:3] == ["remote", "list"] for c in calls) == 1
+        after = json.loads(registrations.read_text())
+        for old, new in zip(before["remotes"], after["remotes"], strict=True):
+            expected_policy = (
+                old.get("recipes_only", False)
+                if old.get("disabled", False)
+                else not allow
+            )
+            assert new.get("recipes_only", False) == expected_policy
+        assert [
+            {k: v for k, v in remote.items() if k != "recipes_only"}
+            for remote in after["remotes"]
+        ] == [
+            {k: v for k, v in remote.items() if k != "recipes_only"}
+            for remote in before["remotes"]
+        ]
+
+
 @pytest.mark.req("SP-ASHIBA-018")
 def test_recipe_folder_contains_the_exact_locked_export(tmp_path, environment):
     """The cache operation returns the exported recipe files at the locked revision."""
@@ -503,3 +592,61 @@ def test_recipe_folder_contains_the_exact_locked_export(tmp_path, environment):
         conan.recipe_folder("sdk/1.2.3#" + "0" * 32)
     assert caught.value.operation == "locate recipe export"
     assert caught.value.next_action
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+def test_recipe_source_folder_contains_the_exact_locked_export_sources(
+    tmp_path, environment
+):
+    """Export sources come from the locked revision even when a newer one exists."""
+    recipe = tmp_path / "recipe"
+    recipe.mkdir()
+    (recipe / "conanfile.py").write_text(
+        "from conan import ConanFile\nclass SDK(ConanFile):\n"
+        '    name = "sdk"\n    exports_sources = "sources/*"\n'
+    )
+    (recipe / "sources").mkdir()
+    data = recipe / "sources" / "redist.json"
+    data.write_text('{"revision": "locked"}\n')
+    conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
+    reference = conan.export_recipe(recipe, "sdk/1.2.3#" + "0" * 32)
+    data.write_text('{"revision": "newer"}\n')
+    newer = conan.export_recipe(recipe, "sdk/1.2.3#" + "0" * 32)
+    folder = conan.recipe_source_folder(reference)
+    assert folder.is_relative_to(tmp_path / "home")
+    assert (folder / "sources/redist.json").read_text() == '{"revision": "locked"}\n'
+    assert (conan.recipe_source_folder(newer) / "sources/redist.json").read_bytes() == (
+        data.read_bytes()
+    )
+    with pytest.raises(AshibaError) as caught:
+        conan.recipe_source_folder("sdk/1.2.3#" + "0" * 32)
+    assert caught.value.operation == "locate recipe export sources"
+    assert caught.value.next_action
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.parametrize("empty", [False, True], ids=["absent", "empty"])
+def test_recipe_source_folder_is_optional_without_export_sources(
+    tmp_path, environment, empty
+):
+    """Absent and empty export-source directories do not change a recipe's contents."""
+    recipe = tmp_path / "recipe"
+    recipe.mkdir()
+    (recipe / "conanfile.py").write_text(
+        'from conan import ConanFile\nclass SDK(ConanFile):\n    name = "sdk"\n'
+    )
+    conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
+    reference = conan.export_recipe(recipe, "sdk/1.2.3#" + "0" * 32)
+    result = subprocess.run(
+        [conan.executable, "cache", "path", reference, "--folder", "export_source"],
+        env=dict(conan.environment),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    folder = Path(result.stdout.strip())
+    # Fault setup is limited to this test's disposable cache, addressed by the CLI.
+    folder.mkdir(parents=True, exist_ok=True)
+    if not empty:
+        folder.rmdir()
+    assert conan.recipe_source_folder(reference) is None

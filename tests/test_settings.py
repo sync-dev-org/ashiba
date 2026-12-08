@@ -32,6 +32,82 @@ output = "out"
     return config
 
 
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-037")
+@pytest.mark.parametrize("python", [True, False], ids=["pyproject", "standalone"])
+@pytest.mark.parametrize("purpose", [None, "wheel", "cpp", "test"])
+def test_remote_names_use_the_base_or_selected_purpose(tmp_path, python, purpose):
+    """Remote names keep their order and purpose declarations replace the base."""
+    extra = 'remotes = ["conancenter", "team"]\n'
+    if purpose:
+        prefix = "tool.ashiba." if python else ""
+        extra += f'[{prefix}purposes.{purpose}]\nremotes = ["selected", "fallback"]\n'
+    write_project(tmp_path, python=python, extra=extra)
+    settings = load_settings(tmp_path, purpose=purpose or "wheel", environ={})
+    assert settings.remotes == (
+        ("selected", "fallback") if purpose else ("conancenter", "team")
+    )
+    if purpose and purpose != "wheel":
+        assert load_settings(tmp_path, environ={}).remotes == ("conancenter", "team")
+
+
+@pytest.mark.req("SP-ASHIBA-037")
+@pytest.mark.parametrize("python", [True, False], ids=["pyproject", "standalone"])
+def test_recipe_remotes_default_to_conancenter(tmp_path, python):
+    """Omitting remotes selects only ConanCenter in either configuration file."""
+    write_project(tmp_path, python=python)
+    assert load_settings(tmp_path, environ={}).remotes == ("conancenter",)
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-037")
+@pytest.mark.parametrize("python", [True, False], ids=["pyproject", "standalone"])
+@pytest.mark.parametrize(
+    "value",
+    [[], [""], ["  "], ["one", "one"], ["one", 1], [True], [[]], {}, True, 1, "one"],
+)
+def test_invalid_remote_names_stop_before_any_process(
+    tmp_path, python, value, monkeypatch
+):
+    """Remotes require distinct nonempty strings before Conan can be launched."""
+    write_project(tmp_path, python=python, extra=f"remotes = {json.dumps(value)}\n")
+
+    def run(*args, **kwargs):
+        pytest.fail("invalid remotes must not launch a process")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(SettingsError) as caught:
+        load_settings(tmp_path, environ={})
+    assert "remotes" in caught.value.reason
+    assert "unknown setting" not in caught.value.reason
+    assert caught.value.operation == "read settings"
+    assert caught.value.next_action
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-037")
+@pytest.mark.parametrize("python", [True, False], ids=["pyproject", "standalone"])
+@pytest.mark.parametrize("purpose", [False, True], ids=["base", "purpose"])
+@pytest.mark.parametrize("name", ["team*", "team?", "team[1]", "team[1", "team]1"])
+def test_remote_pattern_characters_are_preserved_for_online_validation(
+    tmp_path, python, purpose, name, monkeypatch
+):
+    """Settings preserve names for matching against the selected Conan home."""
+    prefix = "tool.ashiba." if python else ""
+    table = f"[{prefix}purposes.test]\n" if purpose else ""
+    write_project(
+        tmp_path,
+        python=python,
+        extra=table + f"remotes = {json.dumps(['team', name])}\n",
+    )
+
+    def run(*args, **kwargs):
+        pytest.fail("reading remote names must not launch a process")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert load_settings(tmp_path, purpose="test", environ={}).remotes == ("team", name)
+
+
 def write_binary_project(root, source, checksum):
     declaration = {
         "repository": "example/dependencies",

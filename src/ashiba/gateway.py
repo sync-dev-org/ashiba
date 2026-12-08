@@ -1,5 +1,6 @@
 """Conan and GitHub CLI operations with private, short-lived credentials."""
 
+import fnmatch
 import json
 import os
 import re
@@ -283,10 +284,18 @@ class Conan:
                 action,
             ) from None
 
-    def configure_cache(self, storage: Path, *, remote_binaries: bool | None) -> None:
+    def configure_cache(
+        self,
+        storage: Path,
+        *,
+        remote_binaries: bool | None,
+        remotes: tuple[str, ...] = (),
+    ) -> None:
         """Persist package storage for the importer and every Conan child process.
 
         None leaves remote settings alone for offline and recipe-only stages.
+        Otherwise declared names must be enabled and Conan's matching must select
+        exactly those names before any recipe retrieval or remote policy changes.
         Explicit home selections, including the default home, are honored.
         """
         action = "make the selected Conan home and package storage writable"
@@ -322,12 +331,46 @@ class Conan:
             operation,
             action,
         )
-        remotes = _json_result(result, operation, action)
-        if not isinstance(remotes, list) or any(
+        available = _json_result(result, operation, action)
+        if not isinstance(available, list) or any(
             not isinstance(r, dict) or not isinstance(r.get("name"), str)
-            for r in remotes
+            for r in available
         ):
             raise AshibaError(operation, "Conan returned no remote list", action)
+        by_name = {remote["name"]: remote for remote in available}
+        for name in remotes:
+            remote = by_name.get(name)
+            if remote is None or not remote.get("enabled", True):
+                reason = "not configured" if remote is None else "disabled"
+                raise AshibaError(
+                    "check Conan remotes",
+                    f"declared remote {name} is {reason}",
+                    "add or enable the named remote with conan remote in the selected "
+                    "Conan home, then retry ashiba prepare",
+                )
+        enabled = [r["name"] for r in available if r.get("enabled", True)]
+        selected = set()
+        unmatched = []
+        for name in remotes:
+            matches = {remote for remote in enabled if fnmatch.fnmatch(remote, name)}
+            selected.update(matches)
+            if not matches:
+                unmatched.append(name)
+        declared = set(remotes)
+        if unmatched or selected != declared:
+            raise AshibaError(
+                "check Conan remotes",
+                "Conan remote selection does not match the declaration; "
+                f"declared names: {', '.join(remotes)}; "
+                "unexpected matches: "
+                f"{', '.join(sorted(selected - declared)) or 'none'}; "
+                "unselected names: "
+                f"{', '.join(sorted(declared - selected)) or 'none'}; "
+                f"unmatched declarations: {', '.join(unmatched) or 'none'}",
+                "rename remote registrations with conan remote rename or disable "
+                "unintended remotes with conan remote disable in the selected Conan "
+                "home, then retry ashiba prepare",
+            )
         default_home = (
             Path(
                 self.environment.get("HOME")
@@ -336,17 +379,18 @@ class Conan:
             )
             / ".conan2"
         )
-        if home.resolve() == default_home.resolve() and remotes:
+        if home.resolve() == default_home.resolve() and available:
             print(f"Updating remote binary settings in the default Conan home: {home}")
-        for remote in remotes:
+        for remote in available:
             if remote.get("enabled", True):
                 _execute(
                     [
                         self.executable,
                         "remote",
                         "update",
-                        remote["name"],
                         f"--recipes-only={not remote_binaries}",
+                        "--",
+                        remote["name"],
                     ],
                     self.environment,
                     operation,
@@ -460,6 +504,45 @@ class Conan:
                 action,
             )
         return folder
+
+    def recipe_source_folder(self, reference: str) -> Path | None:
+        """Return the locked export sources, or None for an absent or empty folder."""
+        operation = "locate recipe export sources"
+        action = "prepare the locked recipe with ashiba prepare --stage recipes"
+        result = _execute(
+            [
+                self.executable,
+                "cache",
+                "path",
+                reference,
+                "--folder",
+                "export_source",
+            ],
+            self.environment,
+            operation,
+            action,
+            check=False,
+        )
+        if result.returncode:
+            # Conan's missing-folder diagnostic omits the recipe revision.
+            recipe = reference.split("#", 1)[0]
+            if (
+                f"'export_sources' folder does not exist for the reference {recipe}"
+                in result.stderr
+            ):
+                return None
+            raise AshibaError(operation, "external command failed", action)
+        if not result.stdout.strip():
+            raise AshibaError(
+                operation, "Conan returned no export source directory", action
+            )
+        folder = Path(result.stdout.strip())
+        try:
+            return folder if folder.is_dir() and any(folder.iterdir()) else None
+        except OSError:
+            raise AshibaError(
+                operation, "cannot read the recipe export sources", action
+            ) from None
 
     def export_recipe(self, folder: Path, reference: str) -> str:
         """Export the locked name/version and return Conan's actual reference."""

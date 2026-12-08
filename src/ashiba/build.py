@@ -243,7 +243,7 @@ class Backend:
 def _bundle_recipes(
     archive: Path, settings: Settings, result: PreparationResult
 ) -> None:
-    """Add cache exports to the backend archive without staging in the source."""
+    """Add prepared exports and export sources without staging in the source."""
     action = "check the sdist output directory and the locked recipe exports"
     try:
         relative = settings.recipe_directory.relative_to(Path.cwd())

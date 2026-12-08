@@ -16,7 +16,7 @@ requirements and put the wrapper on `backend-path`:
 
 ```toml
 [build-system]
-requires = ["ashiba==0.3.0", "conan==2.34.0", "scikit-build-core>=1.1,<2"]
+requires = ["ashiba==0.4.0", "conan==2.34.0", "scikit-build-core>=1.1,<2"]
 build-backend = "backend"
 backend-path = ["_build"]
 
@@ -248,6 +248,7 @@ cache directories are created during preparation, not while reading settings.
 | `conan-home` | Explicit Conan home, reusable across preparation stages. |
 | `package-storage` | Explicit Conan package storage directory, reusable across stages. |
 | `remote-binaries` | Boolean; default `false`. Only development mode permits `true`. |
+| `remotes` | Nonempty list of distinct Conan remote names; default `["conancenter"]`. Online modes require Conan's name matching to select exactly the declared names before resolving the graph. Offline mode ignores the list. |
 | `conan-version` | Exact `X.Y.Z`, required only in `ashiba.toml`. Python projects use one `conan==X.Y.Z` in `[build-system].requires` instead. |
 | `purposes` | Tables named `wheel`, `cpp`, and `test` that override settings for that purpose. |
 
@@ -347,12 +348,33 @@ retrieval operation and are removed before compilation.
 Select one mode. The command rejects simultaneous mode choices before starting
 Conan. Release and offline modes reject `remote-binaries = true`.
 
+Development and release modes resolve recipes only from the names declared in
+`remotes`, defaulting to `["conancenter"]`. An absent or disabled declared remote
+in the selected Conan home stops preparation before dependency resolution.
+Conan matches names as patterns using the operating system's normalization rules.
+For stages other than `recipes`, before fetching recipes or starting a graph,
+binary restoration, or installation, ashiba checks that every declared name
+matches at least one enabled remote and that the selected names together equal
+the declared names. An unintended match
+(including case or slash differences on Windows), or a name that matches no
+remote, stops preparation with the affected names and instructions to rename
+registrations or disable unintended remotes. Pattern characters are permitted
+when this check succeeds. Ashiba does not change remote registrations to make
+the selection succeed.
+Consumers using another remote must declare its name when upgrading to 0.4.0.
+This selection applies to dependency graphs, binary restoration, and
+`conan install`; it does not enable remote binary downloads in release mode.
+
 | Stage | Operations |
 | --- | --- |
 | `recipes` | Check the Conan CLI and export declared locked recipes; no binary restoration or install. In offline mode, use cached locked recipes. |
 | `fetch` | Export recipes and restore binaries when configured; no `conan install`. |
 | `install` | Use the prepared cache, run `conan install`, and obtain the generated build environment. No authenticated archive retrieval. |
 | `all` | Complete preparation (default). |
+
+In release mode, `fetch` checks that CMake and Ninja binaries are cached after
+restoration and before reporting success. Missing tool binaries stop preparation
+and leave `restore.json` available for inspection.
 
 Pass identical consumer, lockfile, profiles, options, and conf to the fetch and
 install stages, and reuse their Conan home and package storage. Wheel and
@@ -366,7 +388,7 @@ request Conan user presets in the source directory, explicitly set
 Install the tools for a standalone C++ project, then prepare its `ashiba.toml`:
 
 ```sh
-uv tool install ashiba==0.3.0
+uv tool install ashiba==0.4.0
 uv tool install conan==2.34.0
 ashiba prepare . --purpose cpp --stage all
 ```

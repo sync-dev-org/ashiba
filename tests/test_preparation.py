@@ -1,8 +1,10 @@
 """Locked recipe preparation verifies archives before populating a real cache."""
 
+import fnmatch
 import hashlib
 import io
 import json
+import ntpath
 import os
 import subprocess
 import tarfile
@@ -11,6 +13,7 @@ import traceback
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -604,7 +607,10 @@ def test_offline_missing_binary_explains_preparation_without_remote_access(
     """An offline cache miss stops with a preparation command and no authentication."""
     settings, env = native_project
     settings = replace(
-        settings, mode="offline", package_storage=Path(env["CONAN_HOME"]) / "p"
+        settings,
+        mode="offline",
+        package_storage=Path(env["CONAN_HOME"]) / "p",
+        remotes=("unconfigured-offline-remote",),
     )
     calls = observe_processes(monkeypatch)
     with pytest.raises(AshibaError) as caught:
@@ -614,6 +620,7 @@ def test_offline_missing_binary_explains_preparation_without_remote_access(
     assert not any(c[0] == "gh" or c[1:2] == ["remote"] for c in calls)
     (install,) = [c for c in calls if c[1:2] == ["install"]]
     assert "--no-remote" in install and "--build=never" in install
+    assert not any(a.startswith("--remote") for a in install)
 
 
 @pytest.mark.req("SP-ASHIBA-033")
@@ -623,7 +630,10 @@ def test_recipe_stage_stops_before_graph_restore_and_install(
     """The recipe stage returns its cache locations without binary or build work."""
     settings, env = native_project
     calls = observe_processes(monkeypatch)
-    result = preparation.prepare(replace(settings, stage="recipes"), environ=env)
+    result = preparation.prepare(
+        replace(settings, stage="recipes", remotes=("unconfigured[remote]",)),
+        environ=env,
+    )
     assert result.toolchain is None
     assert result.conan_home == Path(env["CONAN_HOME"])
     assert not any(c[1:2] in (["graph"], ["install"], ["remote"]) for c in calls)
@@ -820,6 +830,327 @@ def binary_job(native_project, tmp_path, monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", run)
     return settings, env, state, token
+
+
+def add_local_remote(conan, directory, name):
+    """Register a real filesystem recipes index without network access."""
+    (directory / "recipes").mkdir(parents=True)
+    subprocess.run(
+        [conan.executable, "remote", "add", "--force", "--", name, str(directory)],
+        env=conan.environment,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
+def configure_remote_recipe(settings, conan, tmp_path, names, location):
+    """Put one locked recipe in a local remote and remove its cached export."""
+    directories = {name: tmp_path / f"remote-{i}" for i, name in enumerate(names)}
+    for name, directory in directories.items():
+        add_local_remote(conan, directory, name)
+    folder = directories[location] / "recipes" / "remoteonly" / "all"
+    folder.mkdir(parents=True)
+    (folder / "conanfile.py").write_text(
+        (tmp_path / "dependency" / "conanfile.py")
+        .read_text()
+        .replace("name = 'dependency'", "name = 'remoteonly'")
+    )
+    (folder.parent / "config.yml").write_text('versions:\n  "1.0":\n    folder: all\n')
+    reference = conan.export_recipe(folder, "remoteonly/1.0#" + "0" * 32)
+    lock = json.loads(settings.lockfile.read_text())
+    lock["requires"] = [reference]
+    settings.lockfile.write_text(json.dumps(lock))
+    settings.consumer.write_text(
+        settings.consumer.read_text().replace("dependency/1.0", "remoteonly/1.0")
+    )
+    subprocess.run(
+        [conan.executable, "remove", "remoteonly/1.0", "-c"],
+        env=conan.environment,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return reference
+
+
+@pytest.mark.req("SP-ASHIBA-037")
+@pytest.mark.req("SP-ASHIBA-033")
+@pytest.mark.parametrize("mode", ["development", "release"])
+@pytest.mark.parametrize(
+    ("declared", "location", "succeeds"),
+    [
+        (None, "conancenter", True),
+        (None, "extra", False),
+        (("extra",), "extra", True),
+        (("conancenter", "extra"), "extra", True),
+        (("team*",), "team*", True),
+        (("--team",), "--team", True),
+    ],
+)
+def test_online_preparation_limits_recipe_resolution_to_declared_remotes(
+    binary_job, conan, tmp_path, mode, declared, location, succeeds
+):
+    """Graph, restore and install share names and cannot fetch from other remotes."""
+    settings, env, state, _ = binary_job
+    reference = configure_remote_recipe(
+        settings,
+        conan,
+        tmp_path,
+        tuple(dict.fromkeys(("conancenter", "extra", *(declared or ())))),
+        location,
+    )
+    settings = replace(settings, mode=mode, options={})
+    if declared is not None:
+        settings = replace(settings, remotes=declared)
+    state["calls"].clear()
+    if succeeds:
+        result = preparation.prepare(settings, environ=env)
+        assert result.toolchain.is_file()
+        assert conan.recipe_cached(reference)
+    else:
+        with pytest.raises(AshibaError) as caught:
+            preparation.prepare(settings, environ=env)
+        assert caught.value.operation == "check build tool binaries"
+        assert not conan.recipe_cached(reference)
+        assert not any(c[1:2] == ["install"] for c in state["calls"])
+    graphs = [c[3:] for c in state["calls"] if c[1:3] == ["graph", "info"]]
+    installs = [c[2:] for c in state["calls"] if c[1:2] == ["install"]]
+    assert graphs and state["graphs"]
+    assert bool(installs) == succeeds
+    for arguments in [*graphs, *state["graphs"], *installs]:
+        assert tuple(
+            value.removeprefix("--remote=")
+            for value in arguments
+            if value.startswith("--remote=")
+        ) == (declared or ("conancenter",))
+        assert "--no-remote" not in arguments
+    remotes = json.loads(
+        subprocess.run(
+            [conan.executable, "remote", "list", "--format=json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert all(remote["enabled"] and remote["recipes_only"] for remote in remotes)
+
+
+@pytest.mark.req("SP-ASHIBA-037")
+@pytest.mark.parametrize("operation", ["graph", "restore", "install"])
+@pytest.mark.parametrize("declared", [None, ("team",), ("team", "backup")])
+def test_declared_remotes_exclude_recipes_from_other_remotes(
+    binary_job, conan, tmp_path, monkeypatch, operation, declared
+):
+    """Each retrieval operation uses only declared remotes, including the default."""
+    settings, env, state, _ = binary_job
+    names = declared or settings.remotes
+    reference = configure_remote_recipe(
+        settings, conan, tmp_path, ("conancenter", *names, "team-extra"), "team-extra"
+    )
+    settings = replace(
+        settings,
+        remotes=names,
+        options={},
+        stage="fetch" if operation == "restore" else "install",
+        remote_binaries=operation == "install",
+    )
+    if operation == "restore":
+        # The authenticated fixture also resolves its received graph through
+        # real Conan before restoring, as an importer would do.
+        previous_run = subprocess.run
+
+        def run(command, **kwargs):
+            result = previous_run(command, **kwargs)
+            if command[:2] == ["gh", "api"]:
+                graph_check = (
+                    "import subprocess, sys\n"
+                    "a = sys.argv\n"
+                    "exe = a[a.index('--conan') + 1]\n"
+                    "graph = a[a.index('--') + 1:]\n"
+                    "subprocess.run([exe, 'graph', 'info', *graph, '--build=missing', "
+                    "'--format=json'], check=True, stdout=subprocess.DEVNULL, "
+                    "stderr=subprocess.DEVNULL)\n"
+                )
+                return subprocess.CompletedProcess(
+                    command,
+                    result.returncode,
+                    graph_check + result.stdout,
+                    result.stderr,
+                )
+            return result
+
+        monkeypatch.setattr(subprocess, "run", run)
+    state["calls"].clear()
+    with pytest.raises(AshibaError) as caught:
+        preparation.prepare(settings, environ=env)
+    assert (
+        caught.value.operation
+        == {
+            "graph": "check build tool binaries",
+            "restore": "restore dependency binaries",
+            "install": "install dependencies",
+        }[operation]
+    )
+    assert not conan.recipe_cached(reference)
+    if operation == "restore":
+        (arguments,) = state["graphs"]
+        assert not state["restored"].exists()
+    else:
+        (command,) = [c for c in state["calls"] if c[1:2] == [operation]]
+        end = command.index(
+            "--build=missing" if operation == "graph" else "--output-folder"
+        )
+        arguments = command[3 if operation == "graph" else 2 : end]
+    assert arguments[-len(names) :] == [f"--remote={name}" for name in names]
+    # A positive control proves this same graph can obtain the locked recipe
+    # when its actual remote is selected instead.
+    result = preparation.prepare(
+        replace(settings, remotes=("team-extra",)), environ=env
+    )
+    assert conan.recipe_cached(reference)
+    if operation == "restore":
+        assert state["restored"].exists()
+        assert result.restore_report.is_file()
+    else:
+        assert result.toolchain.is_file()
+
+
+@pytest.mark.req("SP-ASHIBA-037")
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.req("SP-ASHIBA-019")
+@pytest.mark.parametrize("mode", ["development", "release"])
+@pytest.mark.parametrize(
+    ("declared", "other", "windows", "unmatched"),
+    [
+        (("team*",), "team-extra", False, False),
+        (("team?",), "team1", False, False),
+        (("team[1]",), "team1", False, False),
+        (("team[1]",), None, False, True),
+        (("team*", "team[1]"), None, False, True),
+        (("team",), "TEAM", True, False),
+        (("conancenter",), "CONANCENTER", True, False),
+        (("team/dev",), "team\\dev", True, False),
+    ],
+)
+def test_remote_selection_mismatch_stops_before_any_retrieval(
+    binary_job, conan, tmp_path, monkeypatch, mode, declared, other, windows, unmatched
+):
+    """Unintended matches or unmatched declarations stop all dependency work."""
+    settings, env, state, _ = binary_job
+    names = tuple(
+        dict.fromkeys(("conancenter", *declared, *((other,) if other else ())))
+    )
+    reference = configure_remote_recipe(settings, conan, tmp_path, names, declared[0])
+    settings = replace(
+        settings,
+        mode=mode,
+        remotes=declared,
+        # A missing archive recipe would trigger a download if validation were late.
+        recipes=RecipeArchive(
+            "https://api.github.com/repos/example/recipes/releases/assets/1",
+            "0" * 64,
+            ("remoteonly",),
+        ),
+    )
+    registrations = Path(env["CONAN_HOME"]) / "remotes.json"
+    before = registrations.read_bytes()
+    state["calls"].clear()
+    with monkeypatch.context() as matching:
+        if windows:
+            matching.setattr(
+                fnmatch,
+                "os",
+                SimpleNamespace(path=SimpleNamespace(normcase=ntpath.normcase)),
+            )
+        with pytest.raises(AshibaError) as caught:
+            preparation.prepare(settings, environ=env)
+    assert caught.value.operation == "check Conan remotes"
+    assert all(name in caught.value.reason for name in declared)
+    if other:
+        assert other in caught.value.reason
+    if unmatched:
+        assert "unmatched" in caught.value.reason
+    assert "conan remote" in caught.value.next_action
+    assert "rename" in caught.value.next_action
+    assert "disable" in caught.value.next_action
+    assert sum(c[1:3] == ["remote", "list"] for c in state["calls"]) == 1
+    assert not any(
+        c[1:2] in (["graph"], ["install"], ["cache"], ["export"])
+        or c[1:3] == ["remote", "update"]
+        or c[2:3] == ["restore"]
+        or c[0] == "gh"
+        for c in state["calls"]
+    )
+    assert registrations.read_bytes() == before
+    assert not conan.recipe_cached(reference)
+
+
+@pytest.mark.req("SP-ASHIBA-037")
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.parametrize("mode", ["development", "release"])
+@pytest.mark.parametrize("status", ["missing", "disabled"])
+def test_unavailable_declared_remotes_stop_before_graph_or_restore(
+    binary_job, conan, tmp_path, mode, status
+):
+    """An absent or disabled declared name fails before any dependency resolution."""
+    settings, env, state, _ = binary_job
+    if status == "disabled":
+        add_local_remote(conan, tmp_path / "unavailable", "unavailable")
+        subprocess.run(
+            [conan.executable, "remote", "disable", "unavailable"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    settings = replace(settings, mode=mode, remotes=("conancenter", "unavailable"))
+    state["calls"].clear()
+    with pytest.raises(AshibaError) as caught:
+        preparation.prepare(settings, environ=env)
+    assert "unavailable" in caught.value.reason
+    assert "conan remote" in caught.value.next_action
+    assert not any(
+        c[1:2] in (["graph"], ["install"]) or c[2:3] == ["restore"] or c[0] == "gh"
+        for c in state["calls"]
+    )
+
+
+@pytest.mark.req("SP-ASHIBA-009")
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.req("SP-ASHIBA-033")
+@pytest.mark.parametrize("mode", ["development", "release"])
+@pytest.mark.parametrize("missing_tool", ["cmake", "ninja", None])
+def test_fetch_checks_release_tool_binaries_after_recording_restore(
+    binary_job, mode, missing_tool
+):
+    """Release fetch requires cached tools and preserves restoration on failure."""
+    settings, env, state, _ = binary_job
+    if missing_tool:
+        subprocess.run(
+            ["conan", "remove", f"{missing_tool}/1.0:*", "-c"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    settings = replace(settings, mode=mode, stage="fetch")
+    if mode == "release" and missing_tool:
+        with pytest.raises(AshibaError) as caught:
+            preparation.prepare(settings, environ=env)
+        assert caught.value.operation == "check build tool binaries"
+        assert missing_tool in caught.value.reason
+        assert "ashiba prepare" in caught.value.next_action
+    else:
+        result = preparation.prepare(settings, environ=env)
+        assert result.toolchain is None
+        assert result.restore_report == settings.output / "restore.json"
+    assert state["restored"].is_file()
+    report = json.loads((settings.output / "restore.json").read_text())
+    assert report["restored"][0]["reference"].startswith("dependency/")
+    assert report["misses"][0]["reason"] == "not_in_catalog"
+    assert not any(c[1:2] == ["install"] for c in state["calls"])
 
 
 @pytest.mark.req("SP-ASHIBA-012")

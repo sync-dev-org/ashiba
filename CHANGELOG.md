@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.4.0
+
+New feature with a breaking change. Migration is required for consumers that
+resolve recipes from remotes other than ConanCenter.
+
+- Stop release-mode `fetch` when CMake or Ninja binaries are missing after
+  restoration, preserving `restore.json` when preparation fails.
+- Add `remotes` to select the Conan remote names used for recipe resolution in
+  online dependency graphs, binary restoration, and `conan install`. The default
+  is now `["conancenter"]`; absent or disabled declared remotes stop preparation
+  before dependency resolution. Conan's pattern matching and OS normalization
+  must select exactly the declared names, with a match for every declaration;
+  otherwise preparation stops before any recipe retrieval, graph, restoration,
+  or installation and identifies the names and registration changes needed.
+  Pattern characters are allowed when this check succeeds. Names beginning with
+  `-` are passed as values. Offline mode continues to use only the cache.
+- Include recipe export sources in sdists when `include-sdist = true`, so
+  exporting bundled recipes preserves the revisions in the consumer's lock.
+- Reject conflicting files in recipe exports and export sources before
+  creating an sdist, with the recipe name and relative path in the error.
+- When upgrading to 0.4.0, consumers resolving recipes from another remote must
+  declare its name in `remotes` in `[tool.ashiba]`, at the top level of
+  `ashiba.toml`, or in the applicable purpose table. For example,
+  `remotes = ["conancenter", "team"]` permits both named remotes. The
+  `remote-binaries` policy is unchanged.
+
 ## 0.3.0
 
 New feature with a breaking change. Migration is required for consumers that

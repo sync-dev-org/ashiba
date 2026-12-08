@@ -247,6 +247,68 @@ def binary_source(project, monkeypatch):
     return calls, token
 
 
+@pytest.mark.req("SP-ASHIBA-009")
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.req("SP-ASHIBA-033")
+@pytest.mark.parametrize("tool", ["cmake", "ninja"])
+def test_release_fetch_reports_missing_tools_and_keeps_restore_report(
+    project, binary_source, capsys, tool
+):
+    """The command stops release fetch with a correction before installation."""
+    calls, _ = binary_source
+    folder = project / tool
+    folder.mkdir()
+    (folder / "conanfile.py").write_text(
+        "from conan import ConanFile\nclass Tool(ConanFile):\n"
+        f"    name = {tool!r}\n    version = '1.0'\n"
+        "    package_type = 'application'\n"
+    )
+    consumer = project / "conanfile.py"
+    consumer.write_text(consumer.read_text() + f"    tool_requires = '{tool}/1.0'\n")
+    environment = {**os.environ, "CONAN_HOME": str(project / "file-home")}
+    for arguments in (
+        ["export", str(folder)],
+        [
+            "lock",
+            "create",
+            str(consumer),
+            "--no-remote",
+            "-pr:h",
+            str(project / "file-host"),
+            "-pr:b",
+            str(project / "file-build"),
+            "--lockfile-out",
+            str(project / "conan.lock"),
+        ],
+    ):
+        subprocess.run(
+            [
+                "conan",
+                *arguments,
+                "-cc",
+                f"core.cache:storage_path={project / 'file-packages'}",
+            ],
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    assert (
+        cli.main(["prepare", str(project), "--mode", "release", "--stage", "fetch"])
+        == 1
+    )
+    captured = capsys.readouterr()
+    assert "check build tool binaries" in captured.err
+    assert tool in captured.err
+    assert "ashiba prepare" in captured.err
+    assert json.loads((project / "file-out" / "restore.json").read_text()) == {
+        "schema": 1,
+        "restored": [],
+        "misses": [],
+    }
+    assert not conan_calls(calls, ["install"])
+
+
 @pytest.mark.req("SP-ASHIBA-033")
 @pytest.mark.req("SP-ASHIBA-014")
 @pytest.mark.parametrize("stage", ["recipes", "fetch", "install", "all"])

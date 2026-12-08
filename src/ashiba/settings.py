@@ -54,6 +54,7 @@ _KEYS = {
     "conan-home",
     "package-storage",
     "remote-binaries",
+    "remotes",
 }
 
 
@@ -99,6 +100,7 @@ class Settings:
     conan_home: Path | None = None
     package_storage: Path | None = None
     remote_binaries: bool = False
+    remotes: tuple[str, ...] = ("conancenter",)
 
     @property
     def recipe_directory(self) -> Path:
@@ -160,6 +162,7 @@ def load_settings(
         remote_binaries=_boolean(
             values.get("remote-binaries", False), "remote-binaries"
         ),
+        remotes=_remote_names(values.get("remotes", ["conancenter"])),
     )
 
 
@@ -204,6 +207,20 @@ def _boolean(value: object, key: str) -> bool:
         f"{key} must be a boolean",
         f"set {key} to true/false or ASHIBA_{key.upper().replace('-', '_')} to 1/0",
     )
+
+
+def _remote_names(value: object) -> tuple[str, ...]:
+    if not (
+        isinstance(value, list)
+        and value
+        and all(isinstance(name, str) and name.strip() for name in value)
+        and len(set(value)) == len(value)
+    ):
+        _fail(
+            "remotes must be a nonempty list of distinct nonempty strings",
+            "list the Conan remote names to use in remotes",
+        )
+    return tuple(value)
 
 
 def _optional_path(values: dict, key: str, root: Path, kind: str) -> Path | None:

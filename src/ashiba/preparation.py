@@ -4,10 +4,12 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import tarfile
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from filecmp import cmp
 from pathlib import Path
 from types import MappingProxyType
 
@@ -127,6 +129,9 @@ def _graph_arguments(settings: Settings) -> tuple[str, ...]:
         arguments += ["--conf", f"{key}={value}"]
     if settings.mode == "offline":
         arguments.append("--no-remote")
+    else:
+        for remote in settings.remotes:
+            arguments.append(f"--remote={remote}")
     return tuple(arguments)
 
 
@@ -197,6 +202,7 @@ def prepare(
         remote_binaries=None
         if settings.stage == "recipes" or settings.mode == "offline"
         else settings.remote_binaries,
+        remotes=settings.remotes,
     )
     references = ()
     if settings.stage in ("recipes", "fetch", "all") and settings.mode != "offline":
@@ -205,7 +211,7 @@ def prepare(
         references = _locked_recipes(settings)
     folders = MappingProxyType(
         {
-            reference.split("/", 1)[0]: conan.recipe_folder(reference)
+            reference.split("/", 1)[0]: _recipe_folder(settings, conan, reference)
             for reference in references
         }
     )
@@ -249,6 +255,12 @@ def prepare(
                 "cannot write restore.json",
                 "make the preparation output directory writable, then retry",
             ) from None
+    if (
+        settings.mode != "offline"
+        and not settings.remote_binaries
+        and (settings.stage != "fetch" or settings.mode == "release")
+    ):
+        conan.require_cached_tools(graph)
     if settings.stage == "fetch":
         return PreparationResult(
             settings.output,
@@ -260,8 +272,6 @@ def prepare(
             report_path,
             folders,
         )
-    if settings.mode != "offline" and not settings.remote_binaries:
-        conan.require_cached_tools(graph)
     generators = conan.install(
         graph, settings.output, offline=settings.mode == "offline"
     )
@@ -283,6 +293,65 @@ def prepare(
         report_path,
         folders,
     )
+
+
+def _recipe_folder(settings: Settings, conan: Conan, reference: str) -> Path:
+    """Stage both export trees when the recipe is intended for an sdist."""
+    export = conan.recipe_folder(reference)
+    if (
+        settings.stage != "recipes"
+        or settings.recipes is None
+        or not settings.recipes.include_sdist
+    ):
+        return export
+    sources = conan.recipe_source_folder(reference)
+    if sources is None:
+        return export
+    name = reference.split("/", 1)[0]
+    try:
+        staged = Path(tempfile.mkdtemp(prefix=".sdist-recipe-", dir=settings.output))
+        shutil.copytree(export, staged, symlinks=True, dirs_exist_ok=True)
+        for source in sorted(sources.rglob("*")):
+            relative = source.relative_to(sources)
+            target = staged / relative
+            if target.exists() or target.is_symlink():
+                if source.is_symlink() or target.is_symlink():
+                    if (
+                        source.is_symlink()
+                        and target.is_symlink()
+                        and os.readlink(source) == os.readlink(target)
+                    ):
+                        continue
+                elif source.is_dir() and target.is_dir():
+                    continue
+                elif (
+                    source.is_file()
+                    and target.is_file()
+                    and cmp(source, target, shallow=False)
+                ):
+                    continue
+                raise AshibaError(
+                    "bundle sdist recipes",
+                    f"recipe {name} has conflicting export and export source "
+                    f"contents at {relative.as_posix()}",
+                    "make exports and exports_sources agree at that path, "
+                    "then deliberately regenerate the consumer lock",
+                )
+            if source.is_symlink():
+                target.symlink_to(
+                    os.readlink(source), target_is_directory=source.is_dir()
+                )
+            elif source.is_dir():
+                target.mkdir()
+            else:
+                shutil.copy2(source, target)
+        return staged
+    except OSError:
+        raise AshibaError(
+            "bundle sdist recipes",
+            f"cannot stage export and export source files for recipe {name}",
+            "make the locked recipe exports readable and preparation output writable",
+        ) from None
 
 
 def _locked_recipes(settings: Settings) -> tuple[str, ...]:
