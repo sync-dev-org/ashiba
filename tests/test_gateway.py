@@ -1,0 +1,433 @@
+"""Conan operations use isolated caches and erase download credentials."""
+
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import threading
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+from ashiba import gateway
+from ashiba.errors import AshibaError
+
+VERSION = "2.34.0"
+
+
+@pytest.fixture
+def environment(tmp_path):
+    return {**os.environ, "CONAN_HOME": str(tmp_path / "home")}
+
+
+@pytest.mark.req("SP-ASHIBA-007")
+def test_checked_conan_accepts_the_consumers_exact_cli_version(tmp_path, environment):
+    """The pinned CLI is returned together with its isolated process environment."""
+    before = dict(environment)
+    conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
+    assert Path(conan.executable).is_file()
+    assert conan.environment["CONAN_HOME"] == environment["CONAN_HOME"]
+    assert environment == before
+
+
+@pytest.mark.req("SP-ASHIBA-007")
+@pytest.mark.parametrize("missing", [False, True], ids=["wrong-version", "missing-cli"])
+def test_unavailable_cli_shows_the_pinned_install_command_before_fetching(
+    tmp_path, environment, monkeypatch, missing
+):
+    """A missing or mismatched Conan stops before any dependency operation."""
+    calls = []
+    real_run = subprocess.run
+
+    def run(command, **kwargs):
+        calls.append(command)
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(gateway.subprocess, "run", run)
+    if missing:
+        environment["PATH"] = str(tmp_path / "empty-path")
+    with pytest.raises(AshibaError) as caught:
+        gateway.checked_conan("2.0.0", tmp_path / "out", environ=environment)
+    assert "conan==2.0.0" in caught.value.next_action
+    assert "uv tool install" in caught.value.next_action
+    assert caught.value.operation == "check Conan version"
+    assert all(command[1:] == ["--version"] for command in calls)
+    assert bool(calls) != missing
+
+
+@pytest.mark.req("SP-ASHIBA-007")
+@pytest.mark.parametrize("explicit_home", [False, True])
+def test_unwritable_home_is_handled_before_the_first_conan_process(
+    tmp_path, environment, monkeypatch, explicit_home
+):
+    """An output-local Conan home exists before launch unless one was supplied."""
+    home = tmp_path / "unwritable"
+    home.mkdir()
+    environment["HOME"] = str(home)
+    if not explicit_home:
+        del environment["CONAN_HOME"]
+    real_access, real_run = os.access, subprocess.run
+    observed = []
+
+    def access(path, mode, *args, **kwargs):
+        return False if Path(path) == home else real_access(path, mode, *args, **kwargs)
+
+    def run(command, **kwargs):
+        conan_home = Path(kwargs["env"]["CONAN_HOME"])
+        observed.append((conan_home, conan_home.is_dir()))
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(gateway.os, "access", access)
+    monkeypatch.setattr(gateway.subprocess, "run", run)
+    conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
+    expected = tmp_path / ("home" if explicit_home else "out/home")
+    assert observed == [(expected, True)]
+    assert conan.environment["CONAN_HOME"] == str(expected)
+    assert not (home / ".conan2").exists()
+
+
+@pytest.mark.req("SP-ASHIBA-008")
+@pytest.mark.req("SP-ASHIBA-029")
+def test_recipe_cache_lookup_uses_the_exact_exported_revision(tmp_path, environment):
+    """A real exported recipe is reused only at its complete locked reference."""
+    recipe = tmp_path / "recipe"
+    recipe.mkdir()
+    (recipe / "conanfile.py").write_text(
+        'from conan import ConanFile\nclass SDK(ConanFile):\n    name = "sdk"\n'
+    )
+    conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
+    wrong = "sdk/1.2.3#" + "0" * 32
+    reference = conan.export_recipe(recipe, wrong)
+    assert reference.startswith("sdk/1.2.3#")
+    assert reference != wrong
+    assert conan.recipe_cached(reference)
+    assert not conan.recipe_cached(wrong)
+    assert Path(environment["CONAN_HOME"]).is_dir()
+
+
+@pytest.mark.req("SP-ASHIBA-010")
+@pytest.mark.parametrize(
+    ("location", "needs_token"),
+    [
+        ("https://api.github.com/repos/example/fixture/releases/assets/123", True),
+        ("https://example.invalid/archive.tar.gz", False),
+        ("https://api.github.com.example.invalid/repos/a/b/releases/assets/123", False),
+        ("https://api.github.com/repos/example/fixture/tarball/main", False),
+        ("http://api.github.com/repos/example/fixture/releases/assets/123", False),
+    ],
+)
+def test_only_github_release_asset_api_urls_receive_the_github_token(
+    location, needs_token
+):
+    """Authentication is limited to the declared GitHub Release asset endpoint."""
+    assert gateway._requires_token(location) == needs_token
+
+
+@pytest.mark.req("SP-ASHIBA-010")
+@pytest.mark.req("SP-ASHIBA-029")
+@pytest.mark.parametrize("private", [False, True], ids=["anonymous", "private"])
+@pytest.mark.parametrize("fails", [False, True], ids=["success", "download-failure"])
+def test_downloads_erase_credentials_and_do_not_expose_tokens(
+    tmp_path, environment, monkeypatch, capsys, private, fails
+):
+    """Real Conan downloads leave no token in output, environments or files."""
+    token = "fixture-only-download-token"
+    content = b"recipe archive fixture"
+    observed_credentials, requests, process_checks = [], [], []
+    environment["GH_TOKEN"] = token
+    environment["GITHUB_TOKEN"] = token
+    environment["GH_ENTERPRISE_TOKEN"] = token
+    environment["GITHUB_ENTERPRISE_TOKEN"] = token
+    before = dict(environment)
+    real_run = subprocess.run
+    auth_calls = []
+
+    class Assets(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            requests.append(self.path)
+            assert self.headers.get("Authorization") == (
+                "Bearer " + token if private else None
+            )
+            credentials = list(tmp_path.rglob("source_credentials.json"))
+            if private:
+                (credential,) = credentials
+                observed_credentials.append(
+                    (credential, stat.S_IMODE(credential.stat().st_mode))
+                )
+                assert self.headers["Accept"] == "application/octet-stream"
+                assert (
+                    json.loads(credential.read_text())["credentials"][0]["token"]
+                    == token
+                )
+            else:
+                assert not credentials
+            self.send_response(403 if fails else 200)
+            self.end_headers()
+            self.wfile.write(token.encode() if fails else content)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Assets)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    location = f"http://127.0.0.1:{server.server_port}/assets/123"
+    if private:
+        monkeypatch.setattr(gateway, "_GITHUB_ASSET", re.compile(re.escape(location)))
+
+    def run(command, **kwargs):
+        if Path(command[0]).stem == "gh":
+            auth_calls.append(command)
+            assert command[1:] == ["auth", "token"]
+            assert kwargs["env"]["GH_TOKEN"] == token
+            assert kwargs["env"]["GITHUB_TOKEN"] == token
+            return subprocess.CompletedProcess(command, 0, token + "\n", "")
+        process_checks.append(
+            token not in " ".join(command)
+            and all(token not in value for value in kwargs["env"].values())
+        )
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(gateway.subprocess, "run", run)
+    destination = tmp_path / "out" / "archive.tar.gz"
+    try:
+        conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
+        if fails:
+            with pytest.raises(AshibaError) as caught:
+                conan.fetch_archive(location, destination, environ=environment)
+            assert caught.value.operation == "fetch recipe archive"
+            assert caught.value.next_action
+            diagnostic = "".join(traceback.format_exception(caught.value))
+            assert token not in diagnostic
+            assert not destination.exists()
+        else:
+            result = conan.fetch_archive(location, destination, environ=environment)
+            assert result == destination
+            assert result.read_bytes() == content
+        # A later Conan operation has neither the credential nor the token.
+        assert not conan.recipe_cached("absent/1.0#" + "0" * 32)
+        assert token not in repr(conan.environment)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert requests == ["/assets/123"]
+    assert len(auth_calls) == int(private)
+    assert process_checks and all(process_checks)
+    if private:
+        assert observed_credentials
+        assert all(
+            mode == 0o600 and not path.exists() for path, mode in observed_credentials
+        )
+    assert environment == before
+    output = capsys.readouterr()
+    assert token not in output.out + output.err
+    assert not list(tmp_path.rglob("source_credentials.json"))
+    assert all(
+        token.encode() not in path.read_bytes()
+        for path in tmp_path.rglob("*")
+        if path.is_file()
+    )
+
+
+@pytest.mark.req("SP-ASHIBA-010")
+@pytest.mark.parametrize("failure", ["rejected", "empty", "os-error", "timeout"])
+def test_authentication_failures_are_sanitized_and_remove_the_staging_directory(
+    tmp_path, environment, monkeypatch, capsys, failure
+):
+    """Failed authentication cannot leak process diagnostics or retained files."""
+    token = "fixture-only-auth-error-token"
+    real_run = subprocess.run
+    calls = []
+
+    def run(command, **kwargs):
+        if Path(command[0]).stem != "gh":
+            calls.append(command[1])
+            return real_run(command, **kwargs)
+        if failure == "os-error":
+            raise OSError(token)
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(command, 1, output=token, stderr=token)
+        return subprocess.CompletedProcess(
+            command,
+            1 if failure == "rejected" else 0,
+            token if failure == "rejected" else "",
+            token,
+        )
+
+    monkeypatch.setattr(gateway.subprocess, "run", run)
+    conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
+    destination = tmp_path / "out" / "archive"
+    with pytest.raises(AshibaError) as caught:
+        conan.fetch_archive(
+            "https://api.github.com/repos/example/fixture/releases/assets/123",
+            destination,
+        )
+    assert caught.value.operation == "fetch recipe archive"
+    assert token not in "".join(traceback.format_exception(caught.value))
+    assert calls == ["--version"]
+    assert not destination.exists()
+    assert not list((tmp_path / "out").iterdir())
+    assert not list(tmp_path.rglob("source_credentials.json"))
+    output = capsys.readouterr()
+    assert token not in output.out + output.err
+
+
+@pytest.mark.req("SP-ASHIBA-012")
+def test_failed_recipe_export_has_a_safe_operation_and_next_action(
+    tmp_path, environment, capsys
+):
+    """Conan's raw recipe failure output stays out of the displayed exception."""
+    recipe = tmp_path / "broken"
+    recipe.mkdir()
+    marker = "fixture-only-recipe-output"
+    (recipe / "conanfile.py").write_text(f'raise RuntimeError("{marker}")\n')
+    conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
+    with pytest.raises(AshibaError) as caught:
+        conan.export_recipe(recipe, "broken/1.0#" + "0" * 32)
+    assert caught.value.operation == "export recipe"
+    assert caught.value.next_action
+    assert marker not in "".join(traceback.format_exception(caught.value))
+    output = capsys.readouterr()
+    assert marker not in output.out + output.err
+
+
+@pytest.mark.req("SP-ASHIBA-011")
+def test_build_environment_activates_all_conan_variables_without_changing_parent(
+    tmp_path, environment
+):
+    """Activation preserves Conan variables and strips repository inputs."""
+    (tmp_path / "conanbuild.sh").write_text(
+        "export FIXTURE_UNRELATED_CONAN_VALUE='full environment'\n"
+        "export PATH='/fixture/tool path:'\"$PATH\"\n"
+    )
+    environment.update(GIT_WORK_TREE="/foreign/git", GH_TOKEN="fixture-secret")
+    before = dict(environment)
+    result = gateway.build_environment(tmp_path, environ=environment)
+    assert result["FIXTURE_UNRELATED_CONAN_VALUE"] == "full environment"
+    assert result["PATH"].startswith("/fixture/tool path:")
+    assert "GH_TOKEN" not in result and "GIT_WORK_TREE" not in result
+    assert environment == before
+    assert "FIXTURE_UNRELATED_CONAN_VALUE" not in os.environ
+
+
+@pytest.mark.req("SP-ASHIBA-011")
+def test_windows_environment_uses_the_aggregate_batch_script_once(
+    tmp_path, environment, monkeypatch
+):
+    """The Windows command activates Conan's MSVC-inclusive aggregate through cmd."""
+    monkeypatch.setattr(gateway, "_WINDOWS", True, raising=False)
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append((command, kwargs))
+        assert "conanbuild.bat" in command
+        assert "conanvcvars" not in command
+        assert "&&" in command and "call " in command.lower()
+        assert kwargs["executable"] == environment.get("COMSPEC", "cmd.exe")
+        assert kwargs["shell"] is True
+        assert sys.executable in command
+        return subprocess.CompletedProcess(
+            command, 0, '{"VCINSTALLDIR":"fixture-msvc"}', ""
+        )
+
+    monkeypatch.setattr(gateway.subprocess, "run", run)
+    assert (
+        gateway.build_environment(tmp_path, environ=environment)["VCINSTALLDIR"]
+        == "fixture-msvc"
+    )
+    assert len(calls) == 1
+
+
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.parametrize("failure", ["exit", "invalid-json"])
+def test_activation_failure_is_sanitized(tmp_path, environment, failure, monkeypatch):
+    """Failed or malformed activation reports the operation and next action."""
+    marker = "fixture-only-activation-diagnostic"
+    (tmp_path / "conanbuild.sh").write_text(
+        f"echo {marker} >&2\n"
+        + ("exit 1\n" if failure == "exit" else f"echo {marker}\n")
+    )
+    if failure == "invalid-json":
+        monkeypatch.setattr(
+            gateway.subprocess,
+            "run",
+            lambda command, **kwargs: subprocess.CompletedProcess(
+                command, 0, marker, marker
+            ),
+        )
+    with pytest.raises(AshibaError) as caught:
+        gateway.build_environment(tmp_path, environ=environment)
+    assert caught.value.operation == "read build environment"
+    assert caught.value.next_action
+    assert marker not in str(caught.value)
+
+
+@pytest.mark.req("SP-ASHIBA-009")
+@pytest.mark.req("SP-ASHIBA-033")
+def test_cache_configuration_persists_storage_and_controls_remote_binaries(
+    tmp_path, environment
+):
+    """The importer and later Conan calls share storage and recipe-only policy."""
+    conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
+    home = Path(environment["CONAN_HOME"])
+    (home / "global.conf").write_text(
+        "core.download:parallel=2\ncore.cache:storage_path=/previous\n"
+    )
+    storage = tmp_path / "package storage"
+    for allow in (False, True):
+        conan.configure_cache(storage, remote_binaries=allow)
+        remotes = json.loads(
+            subprocess.run(
+                [conan.executable, "remote", "list", "--format=json"],
+                env=conan.environment,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        )
+        assert remotes
+        assert all(r["recipes_only"] is not allow for r in remotes if r["enabled"])
+    assert (home / "global.conf").read_text() == (
+        "core.download:parallel=2\n" + f"core.cache:storage_path={storage}\n"
+    )
+    assert storage.is_dir()
+
+
+@pytest.mark.req("SP-ASHIBA-009")
+def test_default_conan_home_remote_changes_are_announced(tmp_path, environment, capsys):
+    """An explicitly selected default user cache reports its remote policy change."""
+    environment["HOME"] = str(tmp_path)
+    environment["CONAN_HOME"] = str(tmp_path / ".conan2")
+    conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
+    conan.configure_cache(tmp_path / "packages", remote_binaries=False)
+    output = capsys.readouterr().out
+    assert "remote" in output and str(tmp_path / ".conan2") in output
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+def test_recipe_folder_contains_the_exact_locked_export(tmp_path, environment):
+    """The cache operation returns the exported recipe files at the locked revision."""
+    recipe = tmp_path / "recipe"
+    recipe.mkdir()
+    (recipe / "conanfile.py").write_text(
+        "from conan import ConanFile\nclass SDK(ConanFile):\n"
+        '    name = "sdk"\n    exports = "patches/*"\n'
+    )
+    (recipe / "conandata.yml").write_text("sources: {}\n")
+    (recipe / "patches").mkdir()
+    (recipe / "patches" / "fix.patch").write_text("fixture patch\n")
+    conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
+    reference = conan.export_recipe(recipe, "sdk/1.2.3#" + "0" * 32)
+    folder = conan.recipe_folder(reference)
+    assert folder.is_relative_to(tmp_path / "home")
+    for name in ("conanfile.py", "conandata.yml", "patches/fix.patch"):
+        assert (folder / name).read_bytes() == (recipe / name).read_bytes()
+    with pytest.raises(AshibaError) as caught:
+        conan.recipe_folder("sdk/1.2.3#" + "0" * 32)
+    assert caught.value.operation == "locate recipe export"
+    assert caught.value.next_action

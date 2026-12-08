@@ -1,0 +1,652 @@
+"""Read consumer inputs through the settings module's public interface."""
+
+import json
+
+import pytest
+
+from ashiba.errors import SettingsError
+from ashiba.settings import load_settings
+
+
+def write_project(root, *, python=True, extra="", requires='"conan==2.15.1"'):
+    root.mkdir(parents=True, exist_ok=True)
+    for name in ("conanfile.py", "conan.lock", "profiles/host", "profiles/build"):
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("# consumer input\n")
+    common = """consumer = "conanfile.py"
+lockfile = "conan.lock"
+host-profile = "profiles/host"
+build-profile = "profiles/build"
+output = "out"
+"""
+    if python:
+        config = root / "pyproject.toml"
+        config.write_text(
+            f"[build-system]\nrequires = [{requires}]\n[tool.ashiba]\n" + common + extra
+        )
+    else:
+        config = root / "ashiba.toml"
+        config.write_text('conan-version = "2.15.1"\n' + common + extra)
+    return config
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.parametrize("python", [True, False], ids=["pyproject", "standalone"])
+def test_reads_the_same_inputs_for_python_and_cpp_projects(tmp_path, python):
+    """Both configuration locations supply Conan inputs without a Conan dependency."""
+    config = write_project(
+        tmp_path,
+        python=python,
+        extra='options = {"shared" = true}\nconf = {"tools.build:jobs" = 3}\n',
+    )
+    settings = load_settings(tmp_path, environ={})
+    assert settings.config_file == config
+    assert settings.conan_version == "2.15.1"
+    assert settings.consumer == tmp_path / "conanfile.py"
+    assert settings.lockfile == tmp_path / "conan.lock"
+    assert settings.host_profile == str(tmp_path / "profiles/host")
+    assert settings.build_profile == str(tmp_path / "profiles/build")
+    assert dict(settings.options) == {"shared": "True"}
+    assert dict(settings.conf) == {"tools.build:jobs": "3"}
+    assert settings.output == tmp_path / "out"
+    assert settings.mode == "development"
+    assert settings.stage == "all"
+    assert not settings.output.exists()
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.parametrize("purpose", ["wheel", "cpp", "test"])
+def test_purpose_overrides_only_the_selected_inputs(tmp_path, purpose):
+    """Wheel builds, C++ builds, and C++ tests can select different Conan inputs."""
+    extra = "".join(
+        f"\n[tool.ashiba.purposes.{name}]\n"
+        f'host-profile = "{name}"\noutput = "out/{name}"\n'
+        f'options = {{"purpose" = "{name}"}}\n'
+        for name in ("wheel", "cpp", "test")
+    )
+    write_project(tmp_path, extra=extra)
+    settings = load_settings(tmp_path, purpose=purpose, environ={})
+    assert settings.purpose == purpose
+    assert settings.host_profile == purpose
+    assert settings.output == tmp_path / "out" / purpose
+    assert dict(settings.options) == {"purpose": purpose}
+    assert settings.lockfile == tmp_path / "conan.lock"
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.parametrize(
+    ("override", "expected_mode", "expected_stage", "expected_host", "expected_out"),
+    [
+        ({}, "offline", "fetch", "env-host", "env-out"),
+        (
+            {
+                "mode": "release",
+                "stage": "install",
+                "host-profile": "arg-host",
+                "build-profile": "arg-build",
+                "output": "arg-out",
+            },
+            "release",
+            "install",
+            "arg-host",
+            "arg-out",
+        ),
+        ({"mode": "release"}, "release", "fetch", "env-host", "env-out"),
+    ],
+)
+def test_arguments_override_environment_then_file(
+    tmp_path, override, expected_mode, expected_stage, expected_host, expected_out
+):
+    """Each build choice uses argument, environment, then file precedence."""
+    write_project(tmp_path, extra='mode = "development"\nstage = "recipes"\n')
+    settings = load_settings(
+        tmp_path,
+        overrides=override,
+        environ={
+            "ASHIBA_MODE": "offline",
+            "ASHIBA_STAGE": "fetch",
+            "ASHIBA_HOST_PROFILE": "env-host",
+            "ASHIBA_BUILD_PROFILE": "env-build",
+            "ASHIBA_OUTPUT": "env-out",
+            "UNRELATED_SECRET": "not-a-setting",
+        },
+    )
+    assert settings.mode == expected_mode
+    assert settings.stage == expected_stage
+    assert settings.host_profile == expected_host
+    assert settings.build_profile == override.get("build-profile", "env-build")
+    assert settings.output == tmp_path / expected_out
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+def test_reads_build_choices_from_the_process_environment(tmp_path, monkeypatch):
+    """The default environment input reads only the documented ASHIBA choices."""
+    write_project(tmp_path)
+    monkeypatch.setenv("ASHIBA_MODE", "offline")
+    monkeypatch.setenv("ASHIBA_STAGE", "all")
+    monkeypatch.setenv("ASHIBA_HOST_PROFILE", "host")
+    monkeypatch.setenv("ASHIBA_BUILD_PROFILE", "build")
+    monkeypatch.setenv("ASHIBA_OUTPUT", "out")
+    assert load_settings(tmp_path).mode == "offline"
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.parametrize("suffix", [".json", ".toml"])
+def test_external_recipe_and_binary_declarations_use_their_own_directory(
+    tmp_path, suffix
+):
+    """A JSON or TOML declaration supplies archive inputs without copying values."""
+    declarations = tmp_path / "inputs"
+    declarations.mkdir()
+    archive = declarations / "recipes.tar.gz"
+    archive.write_bytes(b"archive contents are validated by preparation")
+    recipe = {
+        "location": "recipes.tar.gz",
+        "sha256": "a" * 64,
+        "names": ["sdk", "tools"],
+    }
+    binary = {
+        "repository": "example/dependencies",
+        "catalog-tag": "binary-v1",
+        "tool-commit": "abc123",
+    }
+    for name, data in (("recipes", recipe), ("binaries", binary)):
+        file = declarations / (name + suffix)
+        if suffix == ".json":
+            file.write_text(json.dumps(data))
+        else:
+            file.write_text(
+                "\n".join(f"{k} = {json.dumps(v)}" for k, v in data.items())
+            )
+    write_project(
+        tmp_path,
+        extra=(
+            f'recipes = "inputs/recipes{suffix}"\n'
+            f'binaries = "inputs/binaries{suffix}"\n'
+        ),
+    )
+    settings = load_settings(tmp_path, environ={})
+    assert settings.recipes.location == archive
+    assert settings.recipes.sha256 == "a" * 64
+    assert settings.recipes.names == ("sdk", "tools")
+    assert settings.binaries.repository == "example/dependencies"
+    assert settings.binaries.catalog_tag == "binary-v1"
+    assert settings.binaries.tool_commit == "abc123"
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+def test_inline_archive_tables_and_referenced_tables_have_the_same_shape(tmp_path):
+    """Inline declarations retain a remote archive location and its checksum."""
+    write_project(
+        tmp_path,
+        python=False,
+        extra="""[recipes]
+location = "https://example.invalid/releases/recipes.tar.gz"
+sha256 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+names = ["sdk"]
+[binaries]
+repository = "example/dependencies"
+catalog-tag = "v1"
+tool-commit = "abc123"
+""",
+    )
+    settings = load_settings(tmp_path, environ={})
+    assert (
+        settings.recipes.location == "https://example.invalid/releases/recipes.tar.gz"
+    )
+    assert settings.recipes.sha256 == "a" * 64
+    assert settings.recipes.names == ("sdk",)
+    assert settings.binaries.catalog_tag == "v1"
+
+
+@pytest.mark.req("SP-ASHIBA-034")
+@pytest.mark.parametrize("sdist", [False, True], ids=["checkout", "sdist"])
+def test_finds_sibling_sources_and_sources_inside_an_sdist_without_writing(
+    tmp_path, sdist
+):
+    """One relative input locates adjacent checkout files or bundled sdist files."""
+    project = tmp_path / "python"
+    config = write_project(project)
+    source = (project if sdist else tmp_path) / "cpp"
+    source.mkdir()
+    (source / "conanfile.py").write_text("# consumer\n")
+    (source / "conan.lock").write_text("{}\n")
+    (source / "recipe.json").write_text(
+        json.dumps(
+            {
+                "location": "https://example.invalid/recipes.tgz",
+                "sha256": "a" * 64,
+                "names": ["sdk"],
+            }
+        )
+    )
+    config.write_text(
+        config.read_text()
+        .replace('consumer = "conanfile.py"', 'consumer = "../cpp/conanfile.py"')
+        .replace('lockfile = "conan.lock"', 'lockfile = "../cpp/conan.lock"')
+        + 'recipes = "../cpp/recipe.json"\n'
+    )
+    before = {
+        str(p.relative_to(tmp_path)): p.read_bytes()
+        for p in tmp_path.rglob("*")
+        if p.is_file()
+    }
+    settings = load_settings(project, environ={})
+    assert settings.consumer == source / "conanfile.py"
+    assert settings.lockfile == source / "conan.lock"
+    assert settings.recipes.sha256 == "a" * 64
+    after = {
+        str(p.relative_to(tmp_path)): p.read_bytes()
+        for p in tmp_path.rglob("*")
+        if p.is_file()
+    }
+    assert after == before
+    assert not (source / "CMakeUserPresets.json").exists()
+    assert not settings.output.exists()
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+def test_explicit_config_path_selects_a_cpp_project_in_a_mixed_checkout(tmp_path):
+    """An explicit ashiba.toml can be read beside an unrelated pyproject.toml."""
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "unrelated"\n')
+    config = write_project(tmp_path, python=False)
+    assert load_settings(config, environ={}).config_file == config
+    assert load_settings(tmp_path, environ={}).config_file == config
+
+
+@pytest.mark.req("SP-ASHIBA-008")
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.parametrize("names", [None, [], "sdk", ["sdk", "sdk"], [""], ["   "], [7]])
+def test_recipe_declaration_requires_distinct_nonempty_names(tmp_path, names):
+    """Archive recipe names are available before deciding whether to download."""
+    declaration = {"location": "https://example.invalid/r", "sha256": "a" * 64}
+    if names is not None:
+        declaration["names"] = names
+    (tmp_path / "recipes.json").write_text(json.dumps(declaration))
+    write_project(tmp_path, extra='recipes = "recipes.json"\n')
+    with pytest.raises(SettingsError) as caught:
+        load_settings(tmp_path, environ={})
+    assert "names" in caught.value.reason
+    assert caught.value.next_action
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.parametrize(
+    ("old", "new", "key"),
+    [
+        ('consumer = "conanfile.py"\n', "", "consumer"),
+        ('lockfile = "conan.lock"\n', "", "lockfile"),
+        ('host-profile = "profiles/host"\n', "", "host-profile"),
+        ('build-profile = "profiles/build"\n', "", "build-profile"),
+        ('output = "out"\n', "", "output"),
+        ('consumer = "conanfile.py"', 'consumer = "missing.py"', "consumer"),
+        ('lockfile = "conan.lock"', 'lockfile = "missing.lock"', "lockfile"),
+        (
+            'host-profile = "profiles/host"',
+            'host-profile = "profiles/missing"',
+            "host-profile",
+        ),
+        ('output = "out"', "output = 7", "output"),
+        ('output = "out"', 'output = ""', "output"),
+    ],
+)
+def test_missing_or_invalid_required_values_identify_the_setting(
+    tmp_path, old, new, key
+):
+    """Invalid required inputs identify the key and how the user can correct it."""
+    config = write_project(tmp_path)
+    config.write_text(config.read_text().replace(old, new))
+    with pytest.raises(SettingsError) as caught:
+        load_settings(tmp_path, environ={})
+    assert key in caught.value.reason
+    assert caught.value.operation
+    assert caught.value.next_action
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.parametrize(
+    ("extra", "key"),
+    [
+        ('mode = "typo"\n', "mode"),
+        ('stage = "typo"\n', "stage"),
+        ('modde = "offline"\n', "modde"),
+        ("options = []\n", "options"),
+        ('conf = {"jobs" = [1, 2]}\n', "conf"),
+        (
+            'recipes = {location = "https://example.invalid/r", sha256 = "bad"}\n',
+            "sha256",
+        ),
+        ('recipes = {location = "https://example.invalid/recipes"}\n', "sha256"),
+        ('binaries = {repository = "example/deps"}\n', "catalog-tag"),
+        ("purposes = []\n", "purposes"),
+    ],
+)
+def test_invalid_choices_tables_and_archive_inputs_stop_with_a_diagnosis(
+    tmp_path, extra, key
+):
+    """Malformed values stop before preparation and identify the correction."""
+    write_project(tmp_path, extra=extra)
+    with pytest.raises(SettingsError) as caught:
+        load_settings(tmp_path, environ={})
+    assert key in caught.value.reason
+    assert caught.value.next_action
+
+
+@pytest.mark.req("SP-ASHIBA-009")
+def test_offline_and_release_cannot_be_selected_together(tmp_path):
+    """Conflicting modes are rejected while reading the settings."""
+    write_project(tmp_path)
+    with pytest.raises(SettingsError) as caught:
+        load_settings(tmp_path, overrides={"mode": ["offline", "release"]}, environ={})
+    assert "mode" in caught.value.reason
+    assert "one" in caught.value.next_action
+
+
+@pytest.mark.req("SP-ASHIBA-033")
+@pytest.mark.parametrize("stage", ["recipes", "fetch", "install", "all"])
+def test_preparation_can_select_each_stage(tmp_path, stage):
+    """Export, fetch, install, and the full preparation can be selected separately."""
+    write_project(tmp_path)
+    assert (
+        load_settings(tmp_path, overrides={"stage": stage}, environ={}).stage == stage
+    )
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.parametrize(
+    "requires", ["", '"conan>=2"', '"conan==2.15.1", "conan==2.16.0"']
+)
+def test_python_projects_need_one_exact_conan_pin(tmp_path, requires):
+    """A missing, floating, or conflicting Conan version cannot start preparation."""
+    write_project(tmp_path, requires=requires)
+    with pytest.raises(SettingsError) as caught:
+        load_settings(tmp_path, environ={})
+    assert "conan" in caught.value.reason.lower()
+    assert "conan==X.Y.Z" in caught.value.next_action
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.parametrize("version", ["", "2.15", "latest", 12])
+def test_cpp_projects_need_an_exact_conan_version(tmp_path, version):
+    """Standalone projects reject a missing or invalid Conan version."""
+    config = write_project(tmp_path, python=False)
+    config.write_text(config.read_text().replace('"2.15.1"', json.dumps(version)))
+    with pytest.raises(SettingsError) as caught:
+        load_settings(tmp_path, environ={})
+    assert "conan-version" in caught.value.reason
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.parametrize(
+    "contents", ["[tool.ashiba\n", '[tool.ashiba]\nconsumer = "unterminated']
+)
+def test_malformed_toml_reports_the_file_and_next_action(tmp_path, contents):
+    """Malformed TOML identifies the input file and an action to correct it."""
+    config = tmp_path / "pyproject.toml"
+    config.write_text(contents)
+    with pytest.raises(SettingsError) as caught:
+        load_settings(tmp_path, environ={})
+    assert str(config) in caught.value.reason
+    assert "TOML" in caught.value.next_action
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+def test_missing_configuration_reports_where_to_add_inputs(tmp_path):
+    """An absent consumer configuration names the configuration choices."""
+    with pytest.raises(SettingsError) as caught:
+        load_settings(tmp_path, environ={})
+    assert "pyproject.toml" in str(caught.value)
+    assert "ashiba.toml" in str(caught.value)
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.parametrize("contents", ["{invalid json", "[]"])
+def test_malformed_external_json_is_a_settings_failure(tmp_path, contents):
+    """Unreadable JSON and non-table declarations identify the external file."""
+    manifest = tmp_path / "recipes.json"
+    manifest.write_text(contents)
+    write_project(tmp_path, extra='recipes = "recipes.json"\n')
+    with pytest.raises(SettingsError) as caught:
+        load_settings(tmp_path, environ={})
+    assert str(manifest) in caught.value.reason
+    assert caught.value.next_action
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+def test_unknown_purpose_is_rejected(tmp_path):
+    """A misspelled purpose cannot silently select wheel inputs."""
+    write_project(tmp_path)
+    with pytest.raises(SettingsError, match="purpose"):
+        load_settings(tmp_path, purpose="typo", environ={})
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.parametrize("key", ["lockfile", "host-profile", "output"])
+def test_paths_have_the_file_or_directory_kind_required_by_the_setting(tmp_path, key):
+    """Output must be a directory; lock and profile paths must be files."""
+    config = write_project(tmp_path)
+    old = {
+        "lockfile": 'lockfile = "conan.lock"',
+        "host-profile": 'host-profile = "profiles/host"',
+        "output": 'output = "out"',
+    }[key]
+    replacement = "conanfile.py" if key == "output" else "./profiles"
+    config.write_text(config.read_text().replace(old, f'{key} = "{replacement}"'))
+    with pytest.raises(SettingsError) as caught:
+        load_settings(tmp_path, environ={})
+    assert key in caught.value.reason
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+def test_conan_pin_is_not_confused_with_a_different_distribution_name(tmp_path):
+    """Only the Conan distribution supplies its pinned version."""
+    write_project(
+        tmp_path,
+        requires='"conan-helper==9.9.9", " CONAN == 2.15.1 "',
+    )
+    assert load_settings(tmp_path, environ={}).conan_version == "2.15.1"
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.parametrize(
+    "key",
+    [
+        "consumer",
+        "lockfile",
+        "host-profile",
+        "build-profile",
+        "output",
+        "recipes",
+        "binaries",
+        "recipes.location",
+    ],
+)
+@pytest.mark.parametrize(
+    "value", ["bad\x00path", "x" * 256], ids=["null-byte", "long-component"]
+)
+def test_invalid_paths_identify_the_setting_and_how_to_correct_it(tmp_path, key, value):
+    """Invalid path values report the operation, setting, and next action."""
+    config = write_project(tmp_path)
+    if key in ("host-profile", "build-profile"):
+        value = "./" + value
+    if key == "recipes.location":
+        extra = f'recipes = {{location = {json.dumps(value)}, sha256 = "{"a" * 64}"}}\n'
+    elif key in ("recipes", "binaries"):
+        extra = f"{key} = {json.dumps(value)}\n"
+    else:
+        extra = ""
+        config.write_text(
+            "\n".join(
+                f"{key} = {json.dumps(value)}" if line.startswith(f"{key} =") else line
+                for line in config.read_text().splitlines()
+            )
+            + "\n"
+        )
+    if extra:
+        config.write_text(config.read_text() + extra)
+    overrides = {"output": value} if key == "output" else None
+    with pytest.raises(SettingsError) as caught:
+        load_settings(tmp_path, overrides=overrides, environ={})
+    assert caught.value.operation == "read settings"
+    assert key in caught.value.reason
+    assert key in caught.value.next_action
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-012")
+def test_output_cannot_be_created_below_an_existing_file(tmp_path):
+    """An output below a regular file reports the setting and a usable correction."""
+    write_project(tmp_path)
+    with pytest.raises(SettingsError) as caught:
+        load_settings(tmp_path, overrides={"output": "conanfile.py/out"}, environ={})
+    assert caught.value.operation == "read settings"
+    assert "output" in caught.value.reason
+    assert "output" in caught.value.next_action
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+def test_output_accepts_missing_directories_below_an_existing_directory(tmp_path):
+    """A future output with directory ancestors is accepted without creating it."""
+    write_project(tmp_path)
+    output = tmp_path / "new" / "nested" / "out"
+    assert (
+        load_settings(tmp_path, overrides={"output": str(output)}, environ={}).output
+        == output
+    )
+    assert not output.parent.parent.exists()
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-033")
+@pytest.mark.parametrize("source", ["file", "environment", "argument"])
+def test_binary_job_inputs_use_argument_environment_file_precedence(tmp_path, source):
+    """A later stage can select the same baseline, home and package storage."""
+    for name in ("file", "environment", "argument"):
+        (tmp_path / f"{name}.json").write_text("{}")
+    write_project(
+        tmp_path,
+        extra='baseline = "file.json"\nconan-home = "file-home"\n'
+        'package-storage = "file-packages"\nremote-binaries = false\n',
+    )
+    environment = {
+        "ASHIBA_BASELINE": "environment.json",
+        "ASHIBA_CONAN_HOME": "environment-home",
+        "ASHIBA_PACKAGE_STORAGE": "environment-packages",
+        "ASHIBA_REMOTE_BINARIES": "1",
+    }
+    overrides = {
+        "baseline": "argument.json",
+        "conan-home": "argument-home",
+        "package-storage": "argument-packages",
+        "remote-binaries": False,
+    }
+    settings = load_settings(
+        tmp_path,
+        environ={} if source == "file" else environment,
+        overrides=overrides if source == "argument" else None,
+    )
+    assert settings.baseline == tmp_path / f"{source}.json"
+    assert settings.conan_home == tmp_path / f"{source}-home"
+    assert settings.package_storage == tmp_path / f"{source}-packages"
+    assert settings.remote_binaries == (source == "environment")
+    assert not settings.conan_home.exists()
+    assert not settings.package_storage.exists()
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("baseline", "missing.json"),
+        ("conan-home", "conanfile.py"),
+        ("package-storage", "conanfile.py/packages"),
+        ("remote-binaries", "maybe"),
+    ],
+)
+def test_invalid_binary_job_inputs_identify_the_correction(tmp_path, key, value):
+    """Bad baseline, cache locations and boolean choices stop in settings."""
+    write_project(tmp_path)
+    with pytest.raises(SettingsError) as caught:
+        load_settings(tmp_path, overrides={key: value}, environ={})
+    assert key in caught.value.reason
+    assert caught.value.next_action
+
+
+@pytest.mark.req("SP-ASHIBA-009")
+def test_remote_binaries_are_disabled_unless_the_consumer_selects_them(tmp_path):
+    """The default preparation relies on cached or archived tool binaries."""
+    write_project(tmp_path)
+    settings = load_settings(tmp_path, environ={})
+    assert settings.remote_binaries is False
+    assert settings.baseline is None
+    assert settings.conan_home is None
+    assert settings.package_storage is None
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.parametrize("python", [True, False], ids=["pyproject", "standalone"])
+@pytest.mark.parametrize("include", [None, False, True])
+def test_recipe_sdist_inclusion_is_an_explicit_boolean(tmp_path, python, include):
+    """Recipe inclusion is opt-in in both configuration locations."""
+    declaration = {
+        "location": "https://example.invalid/recipes.tgz",
+        "sha256": "a" * 64,
+        "names": ["sdk"],
+    }
+    if include is not None:
+        declaration["include-sdist"] = include
+    (tmp_path / "recipes.json").write_text(json.dumps(declaration))
+    write_project(tmp_path, python=python, extra='recipes = "recipes.json"\n')
+    assert load_settings(tmp_path, environ={}).recipes.include_sdist is bool(include)
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.parametrize("value", ["true", "1", 1, [], None])
+def test_invalid_recipe_sdist_inclusion_stops_before_preparation(tmp_path, value):
+    """Only a TOML/JSON boolean selects recipe inclusion."""
+    (tmp_path / "recipes.json").write_text(
+        json.dumps(
+            {
+                "location": "https://example.invalid/recipes.tgz",
+                "sha256": "a" * 64,
+                "names": ["sdk"],
+                "include-sdist": value,
+            }
+        )
+    )
+    write_project(tmp_path, extra='recipes = "recipes.json"\n')
+    with pytest.raises(SettingsError, match="include-sdist.*boolean"):
+        load_settings(tmp_path, environ={})
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+def test_bundled_recipes_allow_an_unavailable_local_archive(tmp_path):
+    """An extracted sdist loads inputs after the original archive is removed."""
+    bundled = tmp_path / "ashiba-recipes" / "sdk"
+    bundled.mkdir(parents=True)
+    (bundled / "conanfile.py").write_text("# bundled recipe\n")
+    write_project(
+        tmp_path,
+        extra='[tool.ashiba.recipes]\nlocation = "missing-recipes.tgz"\n'
+        'sha256 = "' + "a" * 64 + '"\nnames = ["sdk"]\ninclude-sdist = true\n',
+    )
+    settings = load_settings(tmp_path, environ={})
+    assert settings.recipes.location == tmp_path / "missing-recipes.tgz"
+    assert settings.recipe_directory == tmp_path / "ashiba-recipes"
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.parametrize("declaration", [False, True])
+def test_sdist_settings_do_not_require_conan_inputs_without_inclusion(
+    tmp_path, declaration
+):
+    """Unchanged sdists need no consumer, lock, or profiles."""
+    from ashiba.settings import load_sdist_settings
+
+    contents = '[project]\nname = "tiny"\nversion = "1.0"\n'
+    if declaration:
+        contents += "[tool.ashiba.recipes]\ninclude-sdist = false\n"
+    (tmp_path / "pyproject.toml").write_text(contents)
+    assert load_sdist_settings(tmp_path) is None

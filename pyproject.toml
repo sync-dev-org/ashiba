@@ -1,0 +1,46 @@
+[build-system]
+requires = ["hatchling", "hatch-vcs"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ashiba"
+dynamic = ["version"]
+description = "Build preparation shared by Python and C++ projects"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+ashiba = "ashiba.cli:main"
+
+[dependency-groups]
+dev = [
+    "conan==2.34.0",
+    "pytest",
+    "ruff",
+    "scikit-build-core>=1.1,<2",
+    "tach",
+]
+
+[tool.hatch.version]
+source = "vcs"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ashiba"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/tests", "/pyproject.toml", "/README.md", "/LICENSE", "/CHANGELOG.md", "/tach.toml", "/uv.lock"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "--strict-markers -p no:tach"
+markers = ["req(id): adopted specification item verified by the test"]
+
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

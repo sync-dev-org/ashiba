@@ -1,0 +1,615 @@
+"""Conan and GitHub CLI operations with private, short-lived credentials."""
+
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from types import MappingProxyType
+
+from ashiba.errors import AshibaError
+
+__all__ = ["Conan", "checked_conan", "build_environment"]
+
+_WINDOWS = os.name == "nt"
+_GIT_VARIABLES = {
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CEILING_DIRECTORIES",
+}
+
+_GITHUB_ASSET = re.compile(
+    r"https://api\.github\.com/repos/[^/]+/[^/]+/releases/assets/[0-9]+"
+)
+_TOKEN_VARIABLES = {
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+}
+_FETCH_ACTION = "check gh authentication, archive access and network, then retry"
+
+
+def _execute(
+    command: list[str] | str,
+    environment: Mapping[str, str],
+    operation: str,
+    next_action: str,
+    *,
+    check: bool = True,
+    timeout: int | None = 300,
+    **run_options,
+) -> subprocess.CompletedProcess:
+    try:
+        result = subprocess.run(
+            command,
+            env=environment,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=timeout,
+            **run_options,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise AshibaError(
+            operation, "external command could not complete", next_action
+        ) from None
+    if check and result.returncode:
+        # Command output may contain authentication tokens, including error bodies.
+        raise AshibaError(operation, "external command failed", next_action)
+    return result
+
+
+def _dependency_environment(environ: Mapping[str, str]) -> dict[str, str]:
+    return {
+        k: v for k, v in environ.items() if k not in _TOKEN_VARIABLES | _GIT_VARIABLES
+    }
+
+
+def _json_result(result, operation: str, action: str):
+    try:
+        return json.loads(result.stdout)
+    except (ValueError, TypeError):
+        raise AshibaError(
+            operation, "external command returned invalid JSON", action
+        ) from None
+
+
+def build_environment(
+    output: Path | None, *, environ: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """Activate Conan's entire build environment in a child without changing the caller.
+
+    With no output, return only the safe base environment for a supplied toolchain.
+    Windows activates the aggregate batch script, which includes MSVC exactly once.
+    """
+    environment = _dependency_environment(os.environ if environ is None else environ)
+    if output is None:
+        return environment
+    dump = "import json, os; print(json.dumps(dict(os.environ)))"
+    operation = "read build environment"
+    action = "check Conan's generated conanbuild script, then run ashiba prepare again"
+    if _WINDOWS:
+        command = (
+            f'call "{output / "conanbuild.bat"}" >nul && '
+            + subprocess.list2cmdline([sys.executable, "-c", dump])
+        )
+        result = _execute(
+            command,
+            environment,
+            operation,
+            action,
+            shell=True,
+            executable=environment.get("COMSPEC", "cmd.exe"),
+        )
+    else:
+        activate = f". {shlex.quote(str(output / 'conanbuild.sh'))} >/dev/null"
+        result = _execute(
+            [
+                "/bin/sh",
+                "-c",
+                f"{activate} && {shlex.quote(sys.executable)} -c {shlex.quote(dump)}",
+            ],
+            environment,
+            operation,
+            action,
+        )
+    value = _json_result(result, operation, action)
+    if not isinstance(value, dict) or any(
+        not isinstance(k, str) or not isinstance(v, str) for k, v in value.items()
+    ):
+        raise AshibaError(
+            operation, "activation returned no environment mapping", action
+        )
+    return _dependency_environment(value)
+
+
+def _requires_token(location: str) -> bool:
+    return _GITHUB_ASSET.fullmatch(location) is not None
+
+
+@dataclass(frozen=True)
+class Conan:
+    """Operations on one checked CLI and its token-free process environment.
+
+    Obtain this value with ``checked_conan``. Reuse it for later preparation
+    steps so they operate on the same Conan home and package storage.
+    """
+
+    executable: str
+    environment: Mapping[str, str]
+
+    def restore_binaries(
+        self,
+        graph: tuple[str, ...],
+        output: Path,
+        *,
+        repository: str,
+        catalog_tag: str,
+        tool_commit: str,
+        baseline: Path,
+        environ: Mapping[str, str] | None = None,
+    ) -> dict:
+        """Delegate binary selection and verification to the pinned public tool.
+
+        GitHub credentials live only in a dedicated directory for this operation.
+        The importer and its Conan children receive no token environment variables.
+        """
+        action = (
+            "check binaries.repository, catalog-tag, tool-commit, baseline and "
+            "gh authentication; retry ashiba prepare"
+        )
+        if not re.fullmatch(
+            r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository
+        ) or not re.fullmatch(r"[0-9a-f]{40}", tool_commit):
+            raise AshibaError(
+                "fetch binary tool", "repository or full tool commit is invalid", action
+            )
+        try:
+            with tempfile.TemporaryDirectory(
+                prefix=".binary-download-", dir=output
+            ) as temporary:
+                work = Path(temporary)
+                credentials = work / "gh"
+                credentials.mkdir(mode=0o700)
+                authentication = _execute(
+                    ["gh", "auth", "token"],
+                    os.environ if environ is None else environ,
+                    "fetch binary tool",
+                    action,
+                    timeout=30,
+                )
+                token = authentication.stdout.strip()
+                if not token:
+                    raise AshibaError(
+                        "fetch binary tool",
+                        "gh returned no authentication token",
+                        action,
+                    )
+                descriptor = os.open(
+                    credentials / "hosts.yml",
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                )
+                with os.fdopen(descriptor, "w", encoding="utf-8") as destination:
+                    json.dump(
+                        {"github.com": {"oauth_token": token, "git_protocol": "https"}},
+                        destination,
+                    )
+                environment = {
+                    **self.environment,
+                    "GH_CONFIG_DIR": str(credentials),
+                    "GH_PROMPT_DISABLED": "1",
+                }
+                downloaded = _execute(
+                    [
+                        "gh",
+                        "api",
+                        "-H",
+                        "Accept: application/vnd.github.raw+json",
+                        f"repos/{repository}/contents/tools/binary_cache.py?ref={tool_commit}",
+                    ],
+                    environment,
+                    "fetch binary tool",
+                    action,
+                )
+                importer = work / "binary_cache.py"
+                importer.write_text(downloaded.stdout, encoding="utf-8")
+                result = _execute(
+                    [
+                        sys.executable,
+                        str(importer),
+                        "restore",
+                        "--conan",
+                        self.executable,
+                        "--conan-home",
+                        self.environment["CONAN_HOME"],
+                        "--repository",
+                        repository,
+                        "--baseline",
+                        str(baseline),
+                        "--catalog-tag",
+                        catalog_tag,
+                        "--tool-commit",
+                        tool_commit,
+                        "--",
+                        *graph,
+                    ],
+                    environment,
+                    "restore dependency binaries",
+                    action,
+                    timeout=None,
+                )
+                if token in result.stdout:
+                    raise AshibaError(
+                        "restore dependency binaries",
+                        "importer returned credential-bearing output",
+                        action,
+                    )
+                report = _json_result(result, "restore dependency binaries", action)
+                if (
+                    not isinstance(report, dict)
+                    or report.get("schema") != 1
+                    or not isinstance(report.get("restored"), list)
+                    or not isinstance(report.get("misses"), list)
+                ):
+                    raise AshibaError(
+                        "restore dependency binaries",
+                        "importer returned no restoration report",
+                        action,
+                    )
+                return report
+        except OSError:
+            raise AshibaError(
+                "restore dependency binaries",
+                "cannot write temporary restoration files",
+                action,
+            ) from None
+
+    def configure_cache(self, storage: Path, *, remote_binaries: bool | None) -> None:
+        """Persist package storage for the importer and every Conan child process.
+
+        None leaves remote settings alone for offline and recipe-only stages.
+        Explicit home selections, including the default home, are honored.
+        """
+        action = "make the selected Conan home and package storage writable"
+        try:
+            home = Path(self.environment["CONAN_HOME"])
+            storage.mkdir(parents=True, exist_ok=True)
+            conf = home / "global.conf"
+            lines = (
+                conf.read_text(encoding="utf-8").splitlines() if conf.exists() else []
+            )
+            lines = [
+                line
+                for line in lines
+                if not re.match(r"\s*core\.cache:storage_path\s*=", line)
+            ]
+            conf.write_text(
+                "\n".join([*lines, f"core.cache:storage_path={storage}"]) + "\n",
+                encoding="utf-8",
+            )
+        except (OSError, ValueError, KeyError):
+            raise AshibaError(
+                "configure Conan cache", "cannot configure package storage", action
+            ) from None
+        if remote_binaries is None:
+            return
+        operation = "configure Conan remotes"
+        action = (
+            "check the remotes in the selected Conan home, then retry ashiba prepare"
+        )
+        result = _execute(
+            [self.executable, "remote", "list", "--format=json"],
+            self.environment,
+            operation,
+            action,
+        )
+        remotes = _json_result(result, operation, action)
+        if not isinstance(remotes, list) or any(
+            not isinstance(r, dict) or not isinstance(r.get("name"), str)
+            for r in remotes
+        ):
+            raise AshibaError(operation, "Conan returned no remote list", action)
+        default_home = (
+            Path(
+                self.environment.get("HOME")
+                or self.environment.get("USERPROFILE")
+                or Path.home()
+            )
+            / ".conan2"
+        )
+        if home.resolve() == default_home.resolve() and remotes:
+            print(f"Updating remote binary settings in the default Conan home: {home}")
+        for remote in remotes:
+            if remote.get("enabled", True):
+                _execute(
+                    [
+                        self.executable,
+                        "remote",
+                        "update",
+                        remote["name"],
+                        f"--recipes-only={not remote_binaries}",
+                    ],
+                    self.environment,
+                    operation,
+                    action,
+                )
+
+    def require_cached_tools(self, graph: tuple[str, ...]) -> None:
+        """Reject missing CMake/Ninja binaries before dependency installation."""
+        operation = "check build tool binaries"
+        action = (
+            "prepare compatible CMake/Ninja binary archives or cache entries "
+            "with ashiba prepare"
+        )
+        result = _execute(
+            [
+                self.executable,
+                "graph",
+                "info",
+                *graph,
+                "--build=missing",
+                "-c:a",
+                "tools.graph:skip_binaries=False",
+                "--format=json",
+            ],
+            self.environment,
+            operation,
+            action,
+        )
+        try:
+            nodes = _json_result(result, operation, action)["graph"]["nodes"].values()
+            missing = [
+                str(n.get("ref"))
+                for n in nodes
+                if str(n.get("ref")).split("/", 1)[0] in ("cmake", "ninja")
+                and n.get("binary") != "Cache"
+            ]
+        except (KeyError, TypeError, AttributeError):
+            raise AshibaError(
+                operation, "Conan returned no dependency graph", action
+            ) from None
+        if missing:
+            raise AshibaError(
+                operation,
+                "required tool binaries are missing: " + ", ".join(missing),
+                action,
+            )
+
+    def install(self, graph: tuple[str, ...], output: Path, *, offline: bool) -> Path:
+        """Install exactly one locked graph and return its generators directory."""
+        operation = "install dependencies"
+        action = (
+            "prepare the cache with ashiba prepare --stage all, then retry the build"
+        )
+        policy = (
+            ["--build=never"]
+            if offline
+            else ["--build=missing:~cmake/*", "--build=missing:~ninja/*"]
+        )
+        result = _execute(
+            [
+                self.executable,
+                "install",
+                *graph,
+                "--output-folder",
+                str(output),
+                *policy,
+                "--format=json",
+            ],
+            self.environment,
+            operation,
+            action,
+            timeout=None,
+        )
+        try:
+            folder = _json_result(result, operation, action)["graph"]["nodes"]["0"][
+                "generators_folder"
+            ]
+            if not isinstance(folder, str) or not folder:
+                raise ValueError
+            return Path(folder)
+        except (KeyError, TypeError, ValueError):
+            raise AshibaError(
+                operation, "Conan returned no generators directory", action
+            ) from None
+
+    def recipe_cached(self, reference: str) -> bool:
+        """Check the local cache for an exact recipe revision without remotes."""
+        result = _execute(
+            [self.executable, "cache", "path", reference],
+            self.environment,
+            "check recipe cache",
+            "check the Conan home and locked recipe reference",
+            check=False,
+        )
+        return result.returncode == 0
+
+    def recipe_folder(self, reference: str) -> Path:
+        """Return the cache export directory for the exact locked revision."""
+        action = "prepare the locked recipe with ashiba prepare --stage recipes"
+        result = _execute(
+            [self.executable, "cache", "path", reference],
+            self.environment,
+            "locate recipe export",
+            action,
+        )
+        folder = Path(result.stdout.strip())
+        if not result.stdout.strip() or not (folder / "conanfile.py").is_file():
+            raise AshibaError(
+                "locate recipe export",
+                "Conan returned no recipe export directory",
+                action,
+            )
+        return folder
+
+    def export_recipe(self, folder: Path, reference: str) -> str:
+        """Export the locked name/version and return Conan's actual reference."""
+        match = re.fullmatch(
+            r"([^/@#%\s]+)/([^/@#%\s]+)(?:@([^/#%\s]+)/([^/#%\s]+))?#[^#%\s]+",
+            reference,
+        )
+        action = "check the recipe contents and the consumer's locked reference"
+        if match is None:
+            raise AshibaError(
+                "export recipe", "invalid locked recipe reference", action
+            )
+        name, version, user, channel = match.groups()
+        arguments = ["--name", name, "--version", version]
+        if user is not None:
+            arguments += ["--user", user, "--channel", channel]
+        result = _execute(
+            [
+                self.executable,
+                "export",
+                str(folder),
+                *arguments,
+                "--format=json",
+                "--no-remote",
+            ],
+            self.environment,
+            "export recipe",
+            action,
+        )
+        try:
+            exported = json.loads(result.stdout)["reference"]
+            if not isinstance(exported, str) or not exported:
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            raise AshibaError(
+                "export recipe", "Conan returned no recipe reference", action
+            ) from None
+        return exported
+
+    def fetch_archive(
+        self,
+        location: str,
+        destination: Path,
+        *,
+        environ: Mapping[str, str] | None = None,
+    ) -> Path:
+        """Download an archive, erasing its dedicated credential home on exit.
+
+        Only GitHub Release asset API URLs use ``gh auth token``. Other HTTP
+        URLs download anonymously. Callers verify the declared checksum.
+        """
+        try:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(
+                prefix=".recipe-download-", dir=destination.parent
+            ) as temporary:
+                stage = Path(temporary)
+                home, source = stage / "home", stage / "source"
+                home.mkdir(mode=0o700)
+                source.mkdir()
+                if _requires_token(location):
+                    authentication = _execute(
+                        ["gh", "auth", "token"],
+                        os.environ if environ is None else environ,
+                        "fetch recipe archive",
+                        _FETCH_ACTION,
+                        timeout=30,
+                    )
+                    token = authentication.stdout.strip()
+                    if not token:
+                        raise AshibaError(
+                            "fetch recipe archive",
+                            "gh returned no authentication token",
+                            _FETCH_ACTION,
+                        )
+                    credentials = {
+                        "credentials": [
+                            {
+                                "url": location,
+                                "token": token,
+                                "headers": {"Accept": "application/octet-stream"},
+                            }
+                        ]
+                    }
+                    descriptor = os.open(
+                        home / "source_credentials.json",
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                        0o600,
+                    )
+                    with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+                        json.dump(credentials, output)
+                (source / "conanfile.py").write_text(
+                    "from conan import ConanFile\n"
+                    "from conan.tools.files import download\n"
+                    "class Archive(ConanFile):\n"
+                    "    def source(self):\n"
+                    f"        download(self, {location!r}, 'archive', retry=0)\n",
+                    encoding="utf-8",
+                )
+                _execute(
+                    [self.executable, "source", str(source), "-vwarning"],
+                    {**self.environment, "CONAN_HOME": str(home)},
+                    "fetch recipe archive",
+                    _FETCH_ACTION,
+                )
+                shutil.rmtree(home)
+                shutil.copyfile(source / "archive", destination)
+        except OSError:
+            raise AshibaError(
+                "fetch recipe archive",
+                "cannot store the downloaded archive",
+                _FETCH_ACTION,
+            ) from None
+        return destination
+
+
+def checked_conan(
+    version: str,
+    output: Path,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> Conan:
+    """Prepare the process environment and check the consumer's exact CLI pin."""
+    environment = _dependency_environment(os.environ if environ is None else environ)
+    action = f"install the pinned CLI with: uv tool install conan=={version}"
+    executable = shutil.which("conan", path=environment.get("PATH", os.defpath))
+    if executable is None:
+        raise AshibaError("check Conan version", "Conan CLI is unavailable", action)
+    if not environment.get("CONAN_HOME"):
+        home = Path(
+            environment.get("HOME") or environment.get("USERPROFILE") or Path.home()
+        )
+        if not os.access(home, os.W_OK):
+            environment["CONAN_HOME"] = str(output.resolve() / "home")
+    if environment.get("CONAN_HOME"):
+        try:
+            home = Path(environment["CONAN_HOME"]).resolve()
+            home.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            raise AshibaError(
+                "check Conan version",
+                "cannot create Conan home",
+                "make CONAN_HOME or the preparation output directory writable",
+            ) from None
+        environment["CONAN_HOME"] = str(home)
+    result = _execute(
+        [executable, "--version"],
+        environment,
+        "check Conan version",
+        action,
+    )
+    if result.stdout.strip() != f"Conan version {version}":
+        raise AshibaError(
+            "check Conan version",
+            f"Conan CLI does not match pinned version {version}",
+            action,
+        )
+    return Conan(executable, MappingProxyType(environment))

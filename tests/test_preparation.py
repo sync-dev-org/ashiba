@@ -1,0 +1,986 @@
+"""Locked recipe preparation verifies archives before populating a real cache."""
+
+import hashlib
+import io
+import json
+import os
+import subprocess
+import tarfile
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from ashiba import preparation
+from ashiba.errors import AshibaError
+from ashiba.gateway import checked_conan
+from ashiba.settings import BinaryRestore, RecipeArchive, load_settings
+
+
+@pytest.fixture
+def conan(tmp_path):
+    return checked_conan(
+        "2.34.0",
+        tmp_path / "out",
+        environ={**os.environ, "CONAN_HOME": str(tmp_path / "home")},
+    )
+
+
+def recipe_source(name, *, extra=""):
+    return (
+        "from conan import ConanFile\n"
+        f"class Recipe(ConanFile):\n    name = {name!r}\n" + extra
+    ).encode()
+
+
+def export_fixture(tmp_path, conan, name="sdk", version="1.2.3"):
+    folder = tmp_path / (name + "-source")
+    folder.mkdir(exist_ok=True)
+    (folder / "conanfile.py").write_bytes(recipe_source(name))
+    return conan.export_recipe(folder, f"{name}/{version}#" + "0" * 32)
+
+
+def archive_fixture(tmp_path, names=("sdk",)):
+    archive = tmp_path / "recipes.tar.gz"
+    with tarfile.open(archive, "w:gz") as package:
+        for name in names:
+            data = recipe_source(name)
+            entry = tarfile.TarInfo(f"recipes/{name}/conanfile.py")
+            entry.size = len(data)
+            package.addfile(entry, io.BytesIO(data))
+    return archive
+
+
+def settings_fixture(tmp_path, lock, *, archive=None, names=("sdk",), checksum=None):
+    (tmp_path / "conanfile.py").write_text("# consumer\n")
+    (tmp_path / "conan.lock").write_text(json.dumps(lock))
+    values = (
+        'conan-version = "2.34.0"\nconsumer = "conanfile.py"\n'
+        'lockfile = "conan.lock"\nhost-profile = "default"\n'
+        'build-profile = "default"\noutput = "out"\n'
+    )
+    if archive is not None:
+        checksum = checksum or hashlib.sha256(archive.read_bytes()).hexdigest()
+        values += (
+            f"[recipes]\nlocation = {json.dumps(str(archive))}\n"
+            f"sha256 = {json.dumps(checksum)}\nnames = {json.dumps(list(names))}\n"
+        )
+    (tmp_path / "ashiba.toml").write_text(values)
+    return load_settings(tmp_path, environ={})
+
+
+@pytest.mark.req("SP-ASHIBA-008")
+@pytest.mark.req("SP-ASHIBA-029")
+def test_cached_declared_recipes_need_no_authentication_or_archive_download(
+    tmp_path, conan, monkeypatch
+):
+    """Cached archive recipes are reused even when a remote recipe is absent."""
+    reference = export_fixture(tmp_path, conan)
+    settings = settings_fixture(
+        tmp_path,
+        {"requires": [reference + "%1234567890.0", "remote/9.0#" + "1" * 32]},
+        archive=archive_fixture(tmp_path),
+    )
+    # An inaccessible location proves the cache check precedes any archive I/O.
+    settings = replace(
+        settings,
+        recipes=replace(
+            settings.recipes,
+            location="https://api.github.com/repos/example/fixture/releases/assets/123",
+        ),
+    )
+    real_run = subprocess.run
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        assert Path(command[0]).stem != "gh", "cached recipes must not authenticate"
+        assert command[1] != "source", "cached recipes must not download"
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert preparation._export_recipes(settings, conan) == (reference,)
+    assert calls and all(command[1:3] == ["cache", "path"] for command in calls)
+    assert not settings.output.exists()
+
+
+@pytest.mark.req("SP-ASHIBA-008")
+@pytest.mark.req("SP-ASHIBA-029")
+def test_local_archive_exports_only_declared_locked_recipes_and_reuses_cached_ones(
+    tmp_path, conan, monkeypatch
+):
+    """Generic recipe names and lock groups select exact exports from an archive."""
+    cached = export_fixture(tmp_path, conan, "first-sdk")
+    # Obtain the second revision using a separate test-private Conan home.
+    other = checked_conan(
+        "2.34.0",
+        tmp_path / "other-out",
+        environ={**os.environ, "CONAN_HOME": str(tmp_path / "other-home")},
+    )
+    missing = export_fixture(tmp_path, other, "other-sdk", "4.5.6")
+    archive = archive_fixture(tmp_path, ("first-sdk", "other-sdk", "unrequested"))
+    settings = settings_fixture(
+        tmp_path,
+        {"requires": [cached], "build_requires": [missing + "%1234"]},
+        archive=archive,
+        names=("first-sdk", "other-sdk"),
+    )
+    real_run = subprocess.run
+    exported = []
+
+    def run(command, **kwargs):
+        assert Path(command[0]).stem != "gh", "local files need no authentication"
+        assert command[1] not in ("source", "install")
+        if command[1] == "export":
+            exported.append(Path(command[2]).name)
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    result = preparation.prepare(
+        replace(settings, stage="recipes"), environ=conan.environment
+    )
+    assert result.recipe_references == (cached, missing)
+    assert exported == ["other-sdk"]
+    assert conan.recipe_cached(missing)
+    assert not conan.recipe_cached("unrequested/1.2.3#" + "0" * 32)
+    assert archive.is_file()
+
+
+@pytest.mark.req("SP-ASHIBA-008")
+def test_checksum_mismatch_stops_before_opening_or_extracting_the_archive(
+    tmp_path, conan
+):
+    """A corrupt non-archive with a wrong hash fails at checksum verification."""
+    archive = tmp_path / "not-a-tar.gz"
+    archive.write_bytes(b"unparseable archive with an incorrect hash")
+    settings = settings_fixture(
+        tmp_path,
+        {"requires": ["sdk/1.2.3#" + "0" * 32]},
+        archive=archive,
+        checksum="0" * 64,
+    )
+    with pytest.raises(AshibaError) as caught:
+        preparation._export_recipes(settings, conan)
+    assert caught.value.operation == "verify recipe archive"
+    assert "SHA-256" in caught.value.reason
+    assert caught.value.next_action
+
+
+@pytest.mark.req("SP-ASHIBA-008")
+def test_exported_revision_mismatch_stops_before_dependency_install(
+    tmp_path, conan, monkeypatch
+):
+    """Exporting different recipe contents prevents progression to Conan install."""
+    locked = "sdk/1.2.3#" + "0" * 32
+    settings = settings_fixture(
+        tmp_path, {"requires": [locked]}, archive=archive_fixture(tmp_path)
+    )
+    real_run = subprocess.run
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command[1])
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(AshibaError) as caught:
+        preparation._export_recipes(settings, conan)
+    assert caught.value.operation == "verify recipe revision"
+    assert locked in caught.value.reason
+    assert "install" not in calls
+    assert not conan.recipe_cached(locked)
+    assert caught.value.next_action
+
+
+@pytest.mark.req("SP-ASHIBA-008")
+@pytest.mark.parametrize("defect", ["not-locked", "no-revision", "not-in-archive"])
+def test_missing_archive_recipe_or_locked_revision_identifies_the_input_to_correct(
+    tmp_path, conan, defect
+):
+    """Declared recipes must have a locked revision and a matching archive entry."""
+    reference = "sdk/1.2.3#" + "0" * 32
+    lock = {"requires": [] if defect == "not-locked" else [reference]}
+    if defect == "no-revision":
+        lock["requires"] = ["sdk/1.2.3"]
+    archive = archive_fixture(tmp_path, () if defect == "not-in-archive" else ("sdk",))
+    settings = settings_fixture(tmp_path, lock, archive=archive)
+    with pytest.raises(AshibaError) as caught:
+        preparation._export_recipes(settings, conan)
+    assert "sdk" in caught.value.reason
+    assert caught.value.next_action
+    assert not conan.recipe_cached(reference)
+
+
+@pytest.mark.req("SP-ASHIBA-008")
+def test_no_recipe_declaration_leaves_archive_preparation_empty(tmp_path, conan):
+    """Consumers that declare no recipe archive need no recipe export."""
+    settings = settings_fixture(tmp_path, {})
+    assert preparation._export_recipes(settings, conan) == ()
+    assert not settings.output.exists()
+
+
+@pytest.fixture
+def native_project(tmp_path, conan):
+    """Create tiny real Conan packages, profiles and a locked consumer graph."""
+    profile = tmp_path / "profile"
+    profile.write_text(
+        "[settings]\nos=Linux\narch=x86_64\ncompiler=gcc\ncompiler.version=12\n"
+        "compiler.libcxx=libstdc++11\ncompiler.cppstd=17\nbuild_type=Release\n"
+        "[conf]\ntools.build:jobs=1\n"
+    )
+    env = dict(conan.environment)
+    for name in ("cmake", "ninja", "dependency"):
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / "conanfile.py").write_text(
+            "from conan import ConanFile\nfrom conan.tools.files import save\n"
+            "import os\nclass Package(ConanFile):\n"
+            f"    name = {name!r}\n    version = '1.0'\n"
+            "    settings = 'os', 'arch', 'compiler', 'build_type'\n"
+            "    package_type = 'application'\n"
+            "    options = {'variant': ['a', 'b']}\n"
+            "    default_options = {'variant': 'a'}\n"
+            "    def build(self):\n"
+            "        assert not os.environ.get('GIT_DIR')\n"
+            "        assert not os.environ.get('GH_TOKEN')\n"
+            "    def package(self):\n"
+            "        save(self, os.path.join(self.package_folder, 'value'),\n"
+            "             str(self.options.variant))\n"
+            "    def package_info(self):\n"
+            f"        self.buildenv_info.define('ASHIBA_FIXTURE_{name.upper()}',\n"
+            "                                  'from-conan')\n"
+        )
+        if name == "dependency":
+            conan.export_recipe(folder, name + "/1.0#" + "0" * 32)
+        else:
+            subprocess.run(
+                [
+                    conan.executable,
+                    "create",
+                    str(folder),
+                    "-pr:h",
+                    str(profile),
+                    "-pr:b",
+                    str(profile),
+                    "--no-remote",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+    consumer = tmp_path / "conanfile.py"
+    consumer.write_text(
+        "from conan import ConanFile\nclass Consumer(ConanFile):\n"
+        "    settings = 'os', 'arch', 'compiler', 'build_type'\n"
+        "    requires = 'dependency/1.0'\n"
+        "    tool_requires = 'cmake/1.0', 'ninja/1.0'\n"
+        "    generators = 'CMakeToolchain', 'VirtualBuildEnv'\n"
+    )
+    lock = tmp_path / "conan.lock"
+    subprocess.run(
+        [
+            conan.executable,
+            "lock",
+            "create",
+            str(consumer),
+            "-pr:h",
+            str(profile),
+            "-pr:b",
+            str(profile),
+            "--no-remote",
+            "--lockfile-out",
+            str(lock),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    config = tmp_path / "ashiba.toml"
+    config.write_text(
+        'conan-version = "2.34.0"\nconsumer = "conanfile.py"\n'
+        'lockfile = "conan.lock"\nhost-profile = "./profile"\n'
+        'build-profile = "./profile"\noutput = "out"\n'
+    )
+    return load_settings(tmp_path, environ={}), env
+
+
+def observe_processes(monkeypatch):
+    """Retain only argv and selected nonsecret facts from external operations."""
+    real_run = subprocess.run
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(list(command) if not isinstance(command, str) else command)
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    return calls
+
+
+@pytest.mark.req("SP-ASHIBA-009")
+@pytest.mark.req("SP-ASHIBA-011")
+@pytest.mark.req("SP-ASHIBA-013")
+@pytest.mark.req("SP-ASHIBA-015")
+def test_prepare_installs_once_and_returns_complete_generated_environment(
+    native_project, tmp_path, monkeypatch
+):
+    """Real preparation builds missing dependencies and returns Conan tool variables."""
+    settings, env = native_project
+    # Preserve the populated fixture cache and its normal package location.
+    settings = replace(settings, package_storage=Path(env["CONAN_HOME"]) / "p")
+    env.update(GH_TOKEN="fixture-token", GIT_DIR=str(tmp_path / "foreign-git"))
+    before, process_before = dict(env), dict(os.environ)
+    calls = observe_processes(monkeypatch)
+    result = preparation.prepare(settings, environ=env)
+    installs = [c for c in calls if isinstance(c, list) and c[1:2] == ["install"]]
+    assert len(installs) == 1
+    assert result.toolchain.is_file()
+    assert result.output == settings.output
+    assert result.environment["ASHIBA_FIXTURE_CMAKE"] == "from-conan"
+    assert result.environment["ASHIBA_FIXTURE_NINJA"] == "from-conan"
+    assert "GH_TOKEN" not in result.environment
+    assert "GIT_DIR" not in result.environment
+    assert env == before and dict(os.environ) == process_before
+    assert "--lockfile-partial" not in installs[0]
+    assert not any(a.startswith("--tool-requires") for a in installs[0])
+
+
+@pytest.mark.req("SP-ASHIBA-009")
+@pytest.mark.req("SP-ASHIBA-012")
+def test_offline_missing_binary_explains_preparation_without_remote_access(
+    native_project, monkeypatch
+):
+    """An offline cache miss stops with a preparation command and no authentication."""
+    settings, env = native_project
+    settings = replace(
+        settings, mode="offline", package_storage=Path(env["CONAN_HOME"]) / "p"
+    )
+    calls = observe_processes(monkeypatch)
+    with pytest.raises(AshibaError) as caught:
+        preparation.prepare(settings, environ=env)
+    assert "ashiba" in caught.value.next_action
+    assert "prepare" in caught.value.next_action
+    assert not any(c[0] == "gh" or c[1:2] == ["remote"] for c in calls)
+    (install,) = [c for c in calls if c[1:2] == ["install"]]
+    assert "--no-remote" in install and "--build=never" in install
+
+
+@pytest.mark.req("SP-ASHIBA-033")
+def test_recipe_stage_stops_before_graph_restore_and_install(
+    native_project, monkeypatch
+):
+    """The recipe stage returns its cache locations without binary or build work."""
+    settings, env = native_project
+    calls = observe_processes(monkeypatch)
+    result = preparation.prepare(replace(settings, stage="recipes"), environ=env)
+    assert result.toolchain is None
+    assert result.conan_home == Path(env["CONAN_HOME"])
+    assert not any(c[1:2] in (["graph"], ["install"], ["remote"]) for c in calls)
+
+
+@pytest.mark.req("SP-ASHIBA-013")
+def test_supplied_toolchain_is_returned_without_starting_conan(
+    native_project, monkeypatch
+):
+    """An embedding caller's toolchain bypasses dependency preparation entirely."""
+    settings, env = native_project
+    toolchain = settings.config_file.parent / "supplied toolchain.cmake"
+    toolchain.write_text("# supplied\n")
+    env["PATH"] = ""
+    calls = observe_processes(monkeypatch)
+    result = preparation.prepare(settings, environ=env, toolchain=toolchain)
+    assert result.toolchain == toolchain
+    assert not calls
+
+
+@pytest.mark.req("SP-ASHIBA-009")
+@pytest.mark.req("SP-ASHIBA-032")
+@pytest.mark.parametrize("mode", ["development", "release"])
+@pytest.mark.parametrize("tool", ["cmake", "ninja"])
+def test_missing_tools_stop_before_install_instead_of_building_from_source(
+    native_project, mode, tool, monkeypatch
+):
+    """Missing CMake/Ninja binaries never fall back to a source build or host tool."""
+    settings, env = native_project
+    if mode == "release":
+        baseline = settings.config_file.parent / "baseline.json"
+        baseline.write_text('{"host": [], "build": []}')
+        settings = replace(
+            settings,
+            stage="install",
+            baseline=baseline,
+            binaries=BinaryRestore("example/dependencies", "binary-v1", "a" * 40),
+        )
+    subprocess.run(
+        ["conan", "remove", f"{tool}/1.0:*", "-c"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    calls = observe_processes(monkeypatch)
+    with pytest.raises(AshibaError) as caught:
+        preparation.prepare(
+            replace(settings, mode=mode, package_storage=Path(env["CONAN_HOME"]) / "p"),
+            environ=env,
+        )
+    assert tool in caught.value.reason
+    assert caught.value.next_action
+    assert not any(c[1:2] == ["install"] for c in calls)
+
+
+@pytest.mark.req("SP-ASHIBA-009")
+@pytest.mark.parametrize("mode", ["offline", "release"])
+def test_remote_binary_choice_is_rejected_outside_development(native_project, mode):
+    """A development-only binary source cannot weaken offline or release policy."""
+    settings, env = native_project
+    with pytest.raises(AshibaError, match="remote-binaries"):
+        preparation.prepare(
+            replace(settings, mode=mode, remote_binaries=True), environ=env
+        )
+
+
+@pytest.fixture
+def binary_job(native_project, tmp_path, monkeypatch):
+    """Replace authenticated retrieval; the fetched fixture uses real cache restore."""
+    settings, env = native_project
+    source = tmp_path / "dependency"
+    subprocess.run(
+        [
+            "conan",
+            "create",
+            str(source),
+            "-pr:h",
+            str(tmp_path / "profile"),
+            "-pr:b",
+            str(tmp_path / "profile"),
+            "--no-remote",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    archive = tmp_path / "binary.tgz"
+    subprocess.run(
+        ["conan", "cache", "save", "dependency/1.0:*", "--file", str(archive)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    subprocess.run(
+        ["conan", "remove", "dependency/1.0:*", "-c"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text('{"host": [], "build": []}')
+    settings = replace(
+        settings,
+        baseline=baseline,
+        binaries=BinaryRestore("example/dependencies", "binary-v1", "a" * 40),
+        package_storage=Path(env["CONAN_HOME"]) / "p",
+        options={"dependency/*:variant": "a"},
+        conf={"tools.build:skip_test": "True"},
+    )
+    token = "fixture-only-binary-token"
+    env.update(GH_TOKEN=token, GIT_WORK_TREE="/foreign/git")
+    state = {
+        "failure": None,
+        "calls": [],
+        "credentials": [],
+        "graphs": [],
+        "installed_dependencies": [],
+    }
+    real_run = subprocess.run
+    # No real catalog is needed at this boundary: catalog selection belongs to
+    # the pinned tool. This small fetched program restores an actual Conan archive.
+    script = (
+        "import json, os, subprocess, sys\n"
+        "a = sys.argv\n"
+        "assert 'GH_TOKEN' not in os.environ and 'GIT_WORK_TREE' not in os.environ\n"
+        "home = a[a.index('--conan-home') + 1]\n"
+        "assert os.environ['CONAN_HOME'] == home\n"
+        "exe = a[a.index('--conan') + 1]\n"
+        "subprocess.run([exe, 'cache', 'restore', "
+        + repr(str(archive))
+        + "], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "print(json.dumps({'schema': 1, 'restored': [{'context': 'host',\n"
+        "'reference': 'dependency/1.0#fixture:pid#prev'}], 'misses': [{\n"
+        "'context': 'host', 'reference': 'changed/2.0#r:pid',\n"
+        "'reason': 'not_in_catalog'}]}))\n"
+    )
+
+    def run(command, **kwargs):
+        state["calls"].append(list(command))
+        if Path(command[0]).stem == "gh":
+            if command[1:3] == ["auth", "token"]:
+                assert kwargs["env"]["GH_TOKEN"] == token
+                return subprocess.CompletedProcess(command, 0, token + "\n", "")
+            assert command[1] == "api"
+            assert "ref=" + "a" * 40 in command[-1]
+            assert token not in repr(kwargs["env"])
+            credential = Path(kwargs["env"]["GH_CONFIG_DIR"]) / "hosts.yml"
+            assert token in credential.read_text()
+            state["credentials"].append(credential)
+            if state["failure"] == "download":
+                return subprocess.CompletedProcess(command, 1, token, token)
+            return subprocess.CompletedProcess(command, 0, script, "")
+        if len(command) > 2 and command[2:3] == ["restore"]:
+            assert token not in repr(kwargs["env"])
+            state["graphs"].append(command[command.index("--") + 1 :])
+            if state["failure"] in ("restore", "invalid-json"):
+                return subprocess.CompletedProcess(
+                    command,
+                    int(state["failure"] == "restore"),
+                    "not-json" if state["failure"] == "invalid-json" else token,
+                    token,
+                )
+        if command[1:2] == ["install"]:
+            assert not any(p.exists() for p in state["credentials"])
+            assert token not in repr(kwargs["env"])
+        result = real_run(command, **kwargs)
+        if command[1:2] == ["install"] and result.returncode == 0:
+            state["installed_dependencies"].extend(
+                n["binary"]
+                for n in json.loads(result.stdout)["graph"]["nodes"].values()
+                if str(n.get("ref")).startswith("dependency/")
+            )
+        return result
+
+    monkeypatch.setattr(subprocess, "run", run)
+    return settings, env, state, token
+
+
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.req("SP-ASHIBA-032")
+@pytest.mark.req("SP-ASHIBA-033")
+@pytest.mark.parametrize("staged", [False, True])
+@pytest.mark.parametrize("mode", ["development", "release"])
+def test_binary_restore_and_install_share_inputs_and_reuse_archived_packages(
+    binary_job, tmp_path, staged, mode
+):
+    """Archive restoration and installation resolve one graph across both stages."""
+    settings, env, state, token = binary_job
+    settings = replace(settings, mode=mode)
+    if staged:
+        fetched = preparation.prepare(replace(settings, stage="fetch"), environ=env)
+        assert not any(c[1:2] == ["install"] for c in state["calls"])
+        assert fetched.restore_report.is_file()
+        result = preparation.prepare(
+            replace(
+                settings,
+                stage="install",
+                output=tmp_path / "later-output",
+                conan_home=fetched.conan_home,
+                package_storage=fetched.package_storage,
+            ),
+            environ=env,
+        )
+    else:
+        result = preparation.prepare(settings, environ=env)
+    assert len(state["graphs"]) == 1
+    assert state["installed_dependencies"] == ["Cache"]
+    (install,) = [c for c in state["calls"] if c[1:2] == ["install"]]
+    assert install[2 : install.index("--output-folder")] == state["graphs"][0]
+    assert sum(c[1:3] == ["auth", "token"] for c in state["calls"]) == 1
+    report = json.loads((settings.output / "restore.json").read_text())
+    assert report["restored"][0]["reference"].startswith("dependency/")
+    assert report["misses"][0]["reference"].startswith("changed/")
+    assert not any(p.exists() for p in state["credentials"])
+    assert token not in repr(result.environment)
+    assert result.toolchain.is_file()
+    assert token not in (settings.output / "restore.json").read_text()
+
+
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.parametrize("failure", ["download", "restore", "invalid-json"])
+def test_binary_failures_stop_install_and_erase_credentials(
+    binary_job, failure, capsys
+):
+    """Failed retrieval, restore and malformed reports never reach installation."""
+    settings, env, state, token = binary_job
+    state["failure"] = failure
+    with pytest.raises(AshibaError) as caught:
+        preparation.prepare(settings, environ=env)
+    assert caught.value.operation in (
+        "fetch binary tool",
+        "restore dependency binaries",
+    )
+    assert caught.value.next_action
+    assert token not in str(caught.value)
+    assert not any(c[1:2] == ["install"] for c in state["calls"])
+    assert not any(p.exists() for p in state["credentials"])
+    assert not (settings.output / "restore.json").exists()
+    captured = capsys.readouterr()
+    assert token not in captured.out + captured.err
+
+
+@pytest.mark.req("SP-ASHIBA-009")
+@pytest.mark.req("SP-ASHIBA-033")
+def test_offline_and_install_stages_reuse_prepared_cache_without_authentication(
+    native_project, tmp_path, monkeypatch
+):
+    """A prepared cache runs offline and install skips private recipe/binary inputs."""
+    settings, env = native_project
+    first = preparation.prepare(settings, environ=env)
+    calls = observe_processes(monkeypatch)
+    declared = replace(
+        settings,
+        conan_home=first.conan_home,
+        package_storage=first.package_storage,
+        recipes=RecipeArchive(
+            "https://example.invalid/private.tgz", "0" * 64, ("absent",)
+        ),
+        binaries=BinaryRestore("example/dependencies", "unused", "a" * 40),
+    )
+    for mode in ("offline", "development"):
+        result = preparation.prepare(
+            replace(declared, mode=mode, stage="install", output=tmp_path / mode),
+            environ=env,
+        )
+        assert result.toolchain.is_file()
+    assert not any(c[0] == "gh" or c[1:2] == ["source"] for c in calls)
+    assert sum(c[1:2] == ["install"] for c in calls) == 2
+
+
+@pytest.mark.req("SP-ASHIBA-013")
+def test_a_tool_reference_missing_from_the_lock_is_not_added(
+    native_project, monkeypatch
+):
+    """Preparation refuses an incomplete tool lock instead of adding a requirement."""
+    settings, env = native_project
+    lock = json.loads(settings.lockfile.read_text())
+    lock["build_requires"] = [
+        r for r in lock["build_requires"] if not r.startswith("cmake/")
+    ]
+    settings.lockfile.write_text(json.dumps(lock))
+    before = settings.lockfile.read_bytes()
+    calls = observe_processes(monkeypatch)
+    with pytest.raises(AshibaError) as caught:
+        preparation.prepare(settings, environ=env)
+    assert caught.value.next_action
+    assert settings.lockfile.read_bytes() == before
+    assert not any(c[1:2] == ["install"] for c in calls)
+
+
+@pytest.mark.req("SP-ASHIBA-032")
+@pytest.mark.parametrize("change", ["option", "version", "revision", "profile"])
+def test_changed_dependency_identity_builds_only_that_package_from_source(
+    binary_job, tmp_path, change, monkeypatch
+):
+    """A package outside the restored identity builds while cached tools stay Cache."""
+    settings, env, state, _ = binary_job
+    if change == "option":
+        settings = replace(settings, options={"dependency/*:variant": "b"})
+    elif change == "profile":
+        changed_profile = tmp_path / "changed-profile"
+        changed_profile.write_text(
+            Path(settings.host_profile)
+            .read_text()
+            .replace("build_type=Release", "build_type=Debug")
+        )
+        settings = replace(settings, host_profile=str(changed_profile))
+    else:
+        recipe = tmp_path / "dependency" / "conanfile.py"
+        content = recipe.read_text()
+        if change == "version":
+            recipe.write_text(content.replace("version = '1.0'", "version = '2.0'"))
+            consumer = settings.consumer
+            consumer.write_text(
+                consumer.read_text().replace("dependency/1.0", "dependency/2.0")
+            )
+        else:
+            recipe.write_text(content + "# deliberate revision change\n")
+        subprocess.run(
+            ["conan", "export", str(recipe.parent)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        subprocess.run(
+            [
+                "conan",
+                "lock",
+                "create",
+                str(settings.consumer),
+                "--lockfile=",
+                "--lockfile-out",
+                str(settings.lockfile),
+                "-pr:h",
+                settings.host_profile,
+                "-pr:b",
+                settings.build_profile,
+                "--no-remote",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    current_run = subprocess.run
+    installed = []
+
+    def run(command, **kwargs):
+        result = current_run(command, **kwargs)
+        if command[1:2] == ["install"] and result.returncode == 0:
+            installed.extend(json.loads(result.stdout)["graph"]["nodes"].values())
+        return result
+
+    monkeypatch.setattr(subprocess, "run", run)
+    preparation.prepare(settings, environ=env)
+    dependencies = [n for n in installed if str(n.get("ref")).startswith("dependency/")]
+    assert len(dependencies) == 1 and dependencies[0]["binary"] == "Build"
+    tools = [
+        n for n in installed if str(n.get("ref")).split("/", 1)[0] in ("cmake", "ninja")
+    ]
+    assert len(tools) == 2 and all(n["binary"] == "Cache" for n in tools)
+    assert len(state["graphs"]) == 1
+
+
+@pytest.mark.req("SP-ASHIBA-034")
+@pytest.mark.parametrize("selected", [False, True], ids=["default", "selected"])
+def test_user_presets_write_to_sources_only_when_the_consumer_selects_them(
+    native_project, tmp_path, selected
+):
+    """A real CMake consumer keeps its source files unless user presets are chosen."""
+    settings, env = native_project
+    source = tmp_path / "source"
+    source.mkdir()
+    consumer = source / "conanfile.py"
+    consumer.write_bytes(settings.consumer.read_bytes())
+    (source / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.20)\nproject(Fixture LANGUAGES NONE)\n"
+    )
+    conf = (
+        {"tools.cmake.cmaketoolchain:user_presets": "CMakeUserPresets.json"}
+        if selected
+        else {}
+    )
+    settings = replace(settings, consumer=consumer, conf=conf)
+    before = {
+        str(p.relative_to(source)): p.read_bytes()
+        for p in source.rglob("*")
+        if p.is_file()
+    }
+    preparation.prepare(settings, environ=env)
+    after = {
+        str(p.relative_to(source)): p.read_bytes()
+        for p in source.rglob("*")
+        if p.is_file()
+    }
+    if selected:
+        assert after.keys() - before.keys() == {"CMakeUserPresets.json"}
+        assert json.loads(after.pop("CMakeUserPresets.json"))["include"]
+    assert after == before
+
+
+@pytest.mark.req("SP-ASHIBA-009")
+@pytest.mark.parametrize("stage", ["all", "fetch"])
+def test_development_without_a_baseline_skips_declared_binary_archives(
+    native_project, monkeypatch, stage
+):
+    """A permanent binary declaration does not force archive use for development."""
+    settings, env = native_project
+    settings = replace(
+        settings,
+        stage=stage,
+        binaries=BinaryRestore("example/dependencies", "binary-v1", "a" * 40),
+    )
+    calls = observe_processes(monkeypatch)
+    result = preparation.prepare(settings, environ=env)
+    assert result.restore_report is None
+    assert not any(c[0] == "gh" or c[2:3] == ["restore"] for c in calls)
+    assert sum(c[1:2] == ["install"] for c in calls) == int(stage == "all")
+    if stage == "all":
+        assert result.toolchain.is_file()
+
+
+@pytest.mark.req("SP-ASHIBA-009")
+@pytest.mark.req("SP-ASHIBA-032")
+@pytest.mark.parametrize("missing", ["binaries", "baseline", "both"])
+def test_release_requires_binary_archive_inputs_before_starting_conan(
+    native_project, tmp_path, monkeypatch, missing
+):
+    """Release names missing archive inputs and stops before its first command."""
+    settings, env = native_project
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text('{"host": [], "build": []}')
+    settings = replace(
+        settings,
+        mode="release",
+        binaries=None
+        if missing in ("binaries", "both")
+        else BinaryRestore("example/dependencies", "binary-v1", "a" * 40),
+        baseline=None if missing in ("baseline", "both") else baseline,
+    )
+    calls = observe_processes(monkeypatch)
+    with pytest.raises(AshibaError) as caught:
+        preparation.prepare(settings, environ=env)
+    for key in ("binaries", "baseline") if missing == "both" else (missing,):
+        assert key in caught.value.reason
+        assert key in caught.value.next_action
+    assert not calls
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+def test_recipe_stage_returns_cache_export_folders_for_all_declared_names(
+    tmp_path, conan
+):
+    """Both reused and newly exported recipes expose their complete cache folder."""
+    cached = export_fixture(tmp_path, conan, "cached")
+    other = checked_conan(
+        "2.34.0",
+        tmp_path / "other-out",
+        environ={**os.environ, "CONAN_HOME": str(tmp_path / "other-home")},
+    )
+    missing = export_fixture(tmp_path, other, "fresh")
+    settings = settings_fixture(
+        tmp_path,
+        {"requires": [cached, missing]},
+        archive=archive_fixture(tmp_path, ("cached", "fresh")),
+        names=("cached", "fresh"),
+    )
+    result = preparation.prepare(
+        replace(settings, stage="recipes"), environ=conan.environment
+    )
+    assert dict(result.recipe_folders) == {
+        "cached": conan.recipe_folder(cached),
+        "fresh": conan.recipe_folder(missing),
+    }
+    for name, folder in result.recipe_folders.items():
+        assert (folder / "conanfile.py").read_bytes() == recipe_source(name)
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-008")
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("tampered", [False, True])
+def test_bundled_recipe_exports_without_archive_access_and_checks_revision(
+    tmp_path, conan, monkeypatch, cached, tampered
+):
+    """Bundled contents are checked against the lock even with a populated cache."""
+    other = checked_conan(
+        "2.34.0",
+        tmp_path / "other-out",
+        environ={**os.environ, "CONAN_HOME": str(tmp_path / "other-home")},
+    )
+    reference = export_fixture(tmp_path, conan if cached else other)
+    settings = settings_fixture(
+        tmp_path, {"requires": [reference]}, archive=archive_fixture(tmp_path)
+    )
+    settings = replace(
+        settings,
+        stage="recipes",
+        recipes=replace(
+            settings.recipes, location="https://example.invalid/unavailable"
+        ),
+    )
+    bundled = tmp_path / "ashiba-recipes" / "sdk"
+    bundled.mkdir(parents=True)
+    (bundled / "conanfile.py").write_bytes(
+        recipe_source("sdk") + (b"# changed\n" if tampered else b"")
+    )
+    real_run = subprocess.run
+    commands = []
+
+    def run(command, **kwargs):
+        assert Path(command[0]).stem != "gh", "bundled recipes must not authenticate"
+        assert command[1] != "source", "bundled recipes must not download"
+        commands.append(command[1])
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    if tampered:
+        with pytest.raises(AshibaError) as caught:
+            preparation.prepare(settings, environ=conan.environment)
+        assert caught.value.operation == "verify recipe revision"
+        assert reference in caught.value.reason
+        assert "install" not in commands
+    else:
+        result = preparation.prepare(settings, environ=conan.environment)
+        assert result.recipe_references == (reference,)
+        assert conan.recipe_cached(reference)
+        assert "export" in commands
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.parametrize("source", ["archive", "cache", "bundled"])
+@pytest.mark.parametrize("difference", ["version", "revision"])
+def test_recipe_stage_rejects_different_locked_references_for_one_name(
+    tmp_path, conan, monkeypatch, source, difference
+):
+    """All recipe sources reject an ambiguous name before export or install."""
+    seed = (
+        conan
+        if source == "cache"
+        else checked_conan(
+            "2.34.0",
+            tmp_path / "seed-output",
+            environ={**os.environ, "CONAN_HOME": str(tmp_path / "seed-home")},
+        )
+    )
+    first = export_fixture(tmp_path, seed, version="1.0")
+    recipe = tmp_path / "sdk-source"
+    if difference == "revision":
+        (recipe / "conanfile.py").write_bytes(
+            recipe_source("sdk") + b"# other revision\n"
+        )
+    version = "2.0" if difference == "version" else "1.0"
+    second = seed.export_recipe(recipe, f"sdk/{version}#" + "0" * 32)
+    assert (first.split("#")[1] == second.split("#")[1]) is (difference == "version")
+    settings = settings_fixture(
+        tmp_path,
+        {"requires": [first], "build_requires": [second]},
+        archive=archive_fixture(tmp_path),
+    )
+    if source == "bundled":
+        bundled = settings.recipe_directory / "sdk"
+        bundled.mkdir(parents=True)
+        (bundled / "conanfile.py").write_bytes(recipe_source("sdk"))
+    real_run = subprocess.run
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        assert Path(command[0]).stem != "gh"
+        assert command[1] != "source"
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(AshibaError) as caught:
+        preparation.prepare(
+            replace(settings, stage="recipes"), environ=conan.environment
+        )
+    error = caught.value
+    assert error.operation == "read recipe lock"
+    assert "sdk" in error.reason
+    assert first in error.reason and second in error.reason
+    assert "lock" in error.next_action and "recipes.names" in error.next_action
+    assert not any(command[1] in ("export", "install") for command in calls)
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-012")
+def test_recipe_stage_accepts_one_reference_repeated_across_lock_groups(
+    tmp_path, conan
+):
+    """One exact recipe in two contexts remains a single unambiguous export."""
+    reference = export_fixture(tmp_path, conan)
+    settings = settings_fixture(
+        tmp_path,
+        {"requires": [reference + "%123"], "build_requires": [reference + "%456"]},
+        archive=archive_fixture(tmp_path),
+    )
+    result = preparation.prepare(
+        replace(settings, stage="recipes"), environ=conan.environment
+    )
+    assert result.recipe_references == (reference,)
+    assert dict(result.recipe_folders) == {"sdk": conan.recipe_folder(reference)}

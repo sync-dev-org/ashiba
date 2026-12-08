@@ -1,0 +1,76 @@
+# SP-ASHIBA-021 / SP-ASHIBA-030: direct dependencies and public interfaces.
+source_roots = ["src"]
+root_module = "forbid"
+ignore_type_checking_imports = false
+forbid_circular_dependencies = true
+
+[[modules]]
+path = "ashiba"
+depends_on = []
+
+[[modules]]
+path = "ashiba.settings"
+depends_on = ["ashiba.errors"]
+
+[[modules]]
+path = "ashiba.errors"
+depends_on = []
+
+[[modules]]
+path = "ashiba.sdk"
+depends_on = ["ashiba.errors"]
+
+[[modules]]
+path = "ashiba.stubs"
+depends_on = ["ashiba.errors"]
+
+[[modules]]
+path = "ashiba.gateway"
+depends_on = ["ashiba.errors"]
+
+[[modules]]
+path = "ashiba.preparation"
+depends_on = ["ashiba.gateway", "ashiba.settings", "ashiba.errors"]
+
+[[modules]]
+path = "ashiba.build"
+depends_on = ["ashiba.preparation", "ashiba.settings", "ashiba.errors"]
+
+[[interfaces]]
+from = ['^ashiba\.build$']
+expose = ['^Backend$', '^Settings$', '^PreparationResult$', '^load_settings$', '^prepare$', '^get_requires_for_build_wheel$', '^get_requires_for_build_editable$', '^get_requires_for_build_sdist$', '^build_wheel$', '^build_editable$', '^build_sdist$']
+
+[[modules]]
+path = "ashiba.cli"
+depends_on = ["ashiba.preparation", "ashiba.settings", "ashiba.errors"]
+
+[[interfaces]]
+from = ['^ashiba\.settings$']
+expose = ['^Settings$', '^RecipeArchive$', '^BinaryRestore$', '^load_settings$', '^load_sdist_settings$']
+
+[[interfaces]]
+from = ['^ashiba\.errors$']
+expose = ['^AshibaError$', '^SettingsError$']
+
+[[interfaces]]
+from = ['^ashiba\.sdk$']
+expose = ['^build_archive$']
+
+[[interfaces]]
+from = ['^ashiba\.stubs$']
+expose = ['^generate_stubs$']
+
+[[interfaces]]
+from = ['^ashiba\.gateway$']
+expose = ['^Conan$', '^checked_conan$', '^build_environment$']
+
+[[interfaces]]
+from = ['^ashiba\.preparation$']
+expose = ['^prepare$', '^PreparationResult$']
+
+[[interfaces]]
+from = ['^ashiba\.cli$']
+expose = ['^main$']
+
+[rules]
+unused_ignore_directives = "error"

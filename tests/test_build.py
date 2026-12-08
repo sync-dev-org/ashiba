@@ -1,0 +1,792 @@
+"""Consumer wrappers prepare native dependencies once before the wheel backend."""
+
+import importlib.util
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import zipfile
+from pathlib import Path
+
+import pytest
+from scikit_build_core import build as delegate
+
+from ashiba import build
+from ashiba.errors import AshibaError
+from ashiba.gateway import checked_conan
+
+
+def assert_environment_restored(previous):
+    """Report only variable names if environment restoration differs."""
+    changed = sorted(
+        name
+        for name in os.environ.keys() | previous.keys()
+        if os.environ.get(name) != previous.get(name)
+    )
+    assert changed == []
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch):
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["scikit-build-core>=1.1,<2", '
+        '"conan==2.34.0"]\nbuild-backend = "backend"\n'
+        'backend-path = ["_build"]\n'
+        '[project]\nname = "tiny-consumer"\nversion = "1.0"\n'
+        "[tool.scikit-build]\nwheel.packages = []\nsdist.include = "
+        '["CMakeLists.txt", "tiny.cpp", "conanfile.py", "conan.lock", '
+        '"profile", "_build/backend.py"]\n'
+        '[tool.ashiba]\nconsumer = "conanfile.py"\nlockfile = "conan.lock"\n'
+        'host-profile = "./profile"\nbuild-profile = "./profile"\n'
+        f"output = {json.dumps(str(tmp_path / 'output'))}\n"
+    )
+    (root / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.20)\n"
+        "project(tiny LANGUAGES CXX)\n"
+        'if(NOT "$ENV{ASHIBA_FIXTURE_ENV}" STREQUAL "from-conan")\n'
+        '  message(FATAL_ERROR "missing Conan environment")\nendif()\n'
+        "add_library(tiny SHARED tiny.cpp)\n"
+        "install(TARGETS tiny LIBRARY DESTINATION tiny RUNTIME DESTINATION tiny)\n"
+    )
+    (root / "tiny.cpp").write_text('extern "C" int tiny() { return 42; }\n')
+    wrapper = root / "_build"
+    wrapper.mkdir()
+    (wrapper / "backend.py").write_text("from ashiba.build import *\n")
+    monkeypatch.chdir(root)
+    monkeypatch.delenv("CONAN_HOME", raising=False)
+    return root
+
+
+def observe_processes(monkeypatch):
+    """Retain command arguments, excluding environment mappings and secret values."""
+    real_run = subprocess.run
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    return calls
+
+
+@pytest.fixture
+def native_project(project, tmp_path, monkeypatch):
+    """Package local CMake/Ninja launchers in a real, test-private Conan cache."""
+    conan = checked_conan(
+        "2.34.0",
+        tmp_path / "output",
+        environ={**os.environ, "CONAN_HOME": str(tmp_path / "home")},
+    )
+    profile = project / "profile"
+    profile.write_text(
+        "[settings]\nos=Linux\narch=x86_64\ncompiler=gcc\n"
+        "compiler.version=12\ncompiler.libcxx=libstdc++11\n"
+        "compiler.cppstd=17\nbuild_type=Release\n"
+        "[conf]\ntools.build:jobs=1\n"
+    )
+    for name in ("cmake", "ninja"):
+        executable = shutil.which(name)
+        assert executable, f"the host needs {name} for the tiny native fixture"
+        source = tmp_path / (name + "-source")
+        source.mkdir()
+        launcher = (
+            f"#!{sys.executable}\nimport os\n"
+            f"os.execv({executable!r}, [{executable!r}, *os.sys.argv[1:]])\n"
+        )
+        (source / "conanfile.py").write_text(
+            "from conan import ConanFile\nfrom conan.tools.files import save\n"
+            "import os\nclass Tool(ConanFile):\n"
+            f'    name = {name!r}\n    version = "1.0"\n'
+            '    package_type = "application"\n'
+            "    def package(self):\n"
+            f'        path = os.path.join(self.package_folder, "bin", {name!r})\n'
+            f"        save(self, path, {launcher!r})\n"
+            "        os.chmod(path, 0o755)\n"
+            "    def package_info(self):\n"
+            '        self.buildenv_info.prepend_path("PATH",\n'
+            '            os.path.join(self.package_folder, "bin"))\n'
+            '        self.buildenv_info.define("ASHIBA_FIXTURE_ENV", "from-conan")\n'
+            '        self.buildenv_info.define("INCLUDE", "fixture-msvc-include")\n'
+            '        self.buildenv_info.define("LIB", "fixture-msvc-lib")\n'
+        )
+        subprocess.run(
+            [
+                conan.executable,
+                "create",
+                str(source),
+                "-pr:h",
+                str(profile),
+                "-pr:b",
+                str(profile),
+                "--no-remote",
+            ],
+            env=dict(conan.environment),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    (project / "conanfile.py").write_text(
+        "from conan import ConanFile\nclass Consumer(ConanFile):\n"
+        '    settings = "os", "arch", "compiler", "build_type"\n'
+        '    tool_requires = "cmake/1.0", "ninja/1.0"\n'
+        '    generators = "CMakeToolchain", "VirtualBuildEnv"\n'
+    )
+    subprocess.run(
+        [
+            conan.executable,
+            "lock",
+            "create",
+            str(project),
+            "-pr:h",
+            str(profile),
+            "-pr:b",
+            str(profile),
+            "--no-remote",
+            "--lockfile-out",
+            str(project / "conan.lock"),
+        ],
+        env=dict(conan.environment),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    monkeypatch.setenv("CONAN_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("ASHIBA_PACKAGE_STORAGE", str(tmp_path / "home" / "p"))
+    return project
+
+
+@pytest.mark.req("SP-ASHIBA-015")
+@pytest.mark.parametrize("name", ["wheel", "editable", "sdist"])
+@pytest.mark.parametrize("prefix", ["", "skbuild."])
+def test_requirements_do_not_prepare_or_request_python_native_tools(
+    project,
+    monkeypatch,
+    name,
+    prefix,
+):
+    """Requirements work with no Conan inputs and cannot request CMake or Ninja."""
+    calls = observe_processes(monkeypatch)
+    settings = {
+        "cmake.version": ">=999",
+        "ninja.version": ">=999",
+        "wheel.cmake": "true",
+        "sdist.cmake": "true",
+        "build.requires": ["wrapper-helper>=2"],
+    }
+    settings = {prefix + key: value for key, value in settings.items()}
+    previous = dict(os.environ)
+    requirements = getattr(build, "get_requires_for_build_" + name)(settings)
+    assert requirements == ["wrapper-helper>=2"]
+    assert calls == []
+    assert settings[prefix + "wheel.cmake"] == "true"
+    assert settings[prefix + "sdist.cmake"] == "true"
+    assert_environment_restored(previous)
+
+
+@pytest.mark.req("SP-ASHIBA-005")
+@pytest.mark.req("SP-ASHIBA-011")
+@pytest.mark.req("SP-ASHIBA-015")
+@pytest.mark.parametrize("hook", ["build_wheel", "build_editable"])
+def test_native_build_uses_one_install_and_restores_environment(
+    native_project,
+    tmp_path,
+    monkeypatch,
+    hook,
+):
+    """A real Conan environment reaches scikit-build-core and produces a wheel."""
+    seen = []
+    real_hook = getattr(delegate, hook)
+
+    def check_backend(*args, **kwargs):
+        seen.append(os.environ["ASHIBA_FIXTURE_ENV"])
+        assert os.environ["INCLUDE"] == "fixture-msvc-include"
+        assert os.environ["LIB"] == "fixture-msvc-lib"
+        assert str(tmp_path / "home" / "p") in os.environ["CMAKE_EXECUTABLE"]
+        assert "GIT_DIR" not in os.environ
+        return real_hook(*args, **kwargs)
+
+    monkeypatch.setattr(delegate, hook, check_backend)
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "unrelated-git"))
+    previous = dict(os.environ)
+    calls = observe_processes(monkeypatch)
+    directory = tmp_path / (hook + "-native")
+    result = getattr(build, hook)(
+        str(tmp_path / "dist"),
+        {"build-dir": str(directory)},
+        None,
+    )
+    assert seen == ["from-conan"]
+    assert sum(isinstance(c, list) and c[1:2] == ["install"] for c in calls) == 1
+    assert directory.is_dir()
+    assert list((tmp_path / "output").rglob("conan_toolchain.cmake"))
+    with zipfile.ZipFile(tmp_path / "dist" / result) as wheel:
+        assert any(n.endswith("/METADATA") for n in wheel.namelist())
+        assert any(n.endswith("/WHEEL") for n in wheel.namelist())
+        if hook == "build_wheel":
+            assert any(n.endswith(".so") for n in wheel.namelist())
+    assert_environment_restored(previous)
+    assert not (native_project / "CMakeUserPresets.json").exists()
+
+
+@pytest.mark.req("SP-ASHIBA-011")
+def test_failed_backend_restores_environment(native_project, tmp_path, monkeypatch):
+    """A configure failure restores every caller variable and removes new ones."""
+    with (native_project / "CMakeLists.txt").open("a") as stream:
+        stream.write('message(FATAL_ERROR "fixture configure failure")\n')
+    monkeypatch.setenv("INCLUDE", "caller-include")
+    previous = dict(os.environ)
+    with pytest.raises(SystemExit):
+        build.build_wheel(str(tmp_path / "dist"))
+    assert_environment_restored(previous)
+
+
+@pytest.mark.req("SP-ASHIBA-013")
+@pytest.mark.req("SP-ASHIBA-015")
+@pytest.mark.parametrize(
+    "key", ["cmake.define.CMAKE_TOOLCHAIN_FILE", "cmake.toolchain-file"]
+)
+def test_supplied_toolchain_skips_install_and_remains_after_hook(
+    native_project,
+    tmp_path,
+    monkeypatch,
+    key,
+):
+    """The wrapper can reuse an existing toolchain without additional Conan work."""
+    prepared = build.prepare(build.load_settings(native_project))
+    calls = observe_processes(monkeypatch)
+    previous = dict(os.environ)
+    with monkeypatch.context() as active:
+        for name in set(os.environ) - prepared.environment.keys():
+            active.delenv(name)
+        for name, value in prepared.environment.items():
+            active.setenv(name, value)
+        result = build.build_wheel(
+            str(tmp_path / "dist"),
+            {key: str(prepared.toolchain)},
+        )
+    assert (tmp_path / "dist" / result).is_file()
+    assert prepared.toolchain.is_file()
+    assert not any(isinstance(c, list) and Path(c[0]).stem == "conan" for c in calls)
+    assert_environment_restored(previous)
+
+
+@pytest.mark.req("SP-ASHIBA-017")
+def test_wrapper_changes_preparation_inputs_and_backend_settings(
+    native_project,
+    tmp_path,
+    monkeypatch,
+):
+    """A wrapper uses only build's public API to customize inputs and consume output."""
+    wrapper = native_project / "_build/backend.py"
+    wrapper.write_text("""from dataclasses import replace
+from ashiba.build import Backend, load_settings
+seen = []
+def inputs(config):
+    return replace(load_settings("."), conf={"tools.build:jobs": "1"})
+def configure(result, config):
+    seen.append((result.output, result.environment["ASHIBA_FIXTURE_ENV"]))
+    return {**config, "cmake.define.WRAPPER_SETTING": "enabled"}
+backend = Backend(settings=inputs, configure=configure)
+build_wheel = backend.build_wheel
+""")
+    spec = importlib.util.spec_from_file_location("fixture_wrapper", wrapper)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    directory = tmp_path / "native"
+    calls = observe_processes(monkeypatch)
+    wheel = module.build_wheel(str(tmp_path / "dist"), {"build-dir": str(directory)})
+    assert (tmp_path / "dist" / wheel).is_file()
+    assert module.seen == [(tmp_path / "output", "from-conan")]
+    install = next(c for c in calls if isinstance(c, list) and c[1:2] == ["install"])
+    assert "tools.build:jobs=1" in install
+    assert (
+        "WRAPPER_SETTING:UNINITIALIZED=enabled"
+        in (directory / "CMakeCache.txt").read_text()
+    )
+
+
+@pytest.mark.req("SP-ASHIBA-017")
+def test_wrapper_can_wrap_each_hook_and_use_preparation_without_backend(
+    native_project,
+    tmp_path,
+    monkeypatch,
+):
+    """A wrapper surrounds all hooks and can pass preparation to another backend."""
+    wrapper = native_project / "_build/backend.py"
+    wrapper.write_text("""from pathlib import Path
+from ashiba.build import Backend, prepare, load_settings, PreparationResult, Settings
+backend = Backend()
+events = []
+def around(hook):
+    def invoke(*args, **kwargs):
+        path = Path("LICENSE.fixture")
+        previous = path.read_text()
+        events.append((hook.__name__, "start"))
+        try:
+            path.write_text("wrapper license")
+            return hook(*args, **kwargs)
+        finally:
+            path.write_text(previous)
+            events.append((hook.__name__, "end"))
+    return invoke
+get_requires_for_build_wheel = around(backend.get_requires_for_build_wheel)
+get_requires_for_build_editable = around(backend.get_requires_for_build_editable)
+get_requires_for_build_sdist = around(backend.get_requires_for_build_sdist)
+build_wheel = around(backend.build_wheel)
+build_editable = around(backend.build_editable)
+build_sdist = around(backend.build_sdist)
+def prepare_for_other_backend():
+    settings = load_settings(".")
+    assert isinstance(settings, Settings)
+    result = prepare(settings)
+    assert isinstance(result, PreparationResult)
+    return result
+""")
+    spec = importlib.util.spec_from_file_location("all_hooks_wrapper", wrapper)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    sentinel = native_project / "LICENSE.fixture"
+    sentinel.write_text("original license")
+    for hook in (
+        "get_requires_for_build_wheel",
+        "get_requires_for_build_editable",
+        "get_requires_for_build_sdist",
+    ):
+        assert getattr(module, hook)() == []
+        assert sentinel.read_text() == "original license"
+    for hook in ("build_wheel", "build_editable"):
+        name = getattr(module, hook)(str(tmp_path / hook))
+        assert (tmp_path / hook / name).is_file()
+        assert sentinel.read_text() == "original license"
+    sdist = module.build_sdist(
+        str(tmp_path / "sdist"),
+        {"sdist.include": ["LICENSE.fixture"]},
+    )
+    with tarfile.open(tmp_path / "sdist" / sdist) as archive:
+        assert any(n.endswith("/_build/backend.py") for n in archive.getnames())
+        license_name = next(
+            n for n in archive.getnames() if n.endswith("/LICENSE.fixture")
+        )
+        assert archive.extractfile(license_name).read() == b"wrapper license"
+    assert sentinel.read_text() == "original license"
+    assert len(module.events) == 12
+    assert all(
+        start[0] == end[0] and start[1] == "start" and end[1] == "end"
+        for start, end in zip(module.events[::2], module.events[1::2], strict=True)
+    )
+    # A different backend consumes the same preparation result without using
+    # scikit-build-core hooks or importing an internal ashiba module.
+    result = module.prepare_for_other_backend()
+    assert result.toolchain.is_file()
+    assert result.environment["ASHIBA_FIXTURE_ENV"] == "from-conan"
+
+
+@pytest.mark.req("SP-ASHIBA-016")
+def test_metadata_hooks_are_optional_and_not_exposed():
+    """Frontends obtain metadata from the wheel rather than a separate approximation."""
+    for target in (build, build.Backend()):
+        assert not hasattr(target, "prepare_metadata_for_build_wheel")
+        assert not hasattr(target, "prepare_metadata_for_build_editable")
+
+
+@pytest.mark.req("SP-ASHIBA-004")
+@pytest.mark.req("SP-ASHIBA-005")
+def test_preparation_only_wrapper_imports_without_scikit_build_core(tmp_path):
+    """Import needs no optional backend; a hook explains the missing requirement."""
+    script = """import importlib.abc
+import sys
+class Block(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.startswith("scikit_build_core"):
+            raise ModuleNotFoundError(fullname, name="scikit_build_core")
+sys.meta_path.insert(0, Block())
+from ashiba.build import prepare, Backend
+from ashiba.errors import AshibaError
+assert callable(prepare)
+try:
+    Backend().get_requires_for_build_wheel()
+except AshibaError as error:
+    assert "[build-system]" in error.next_action
+    assert "requires" in error.next_action
+    assert "scikit-build-core" in error.next_action
+else:
+    raise AssertionError("missing backend must fail")
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, capture_output=True)
+
+
+@pytest.mark.req("SP-ASHIBA-011")
+@pytest.mark.parametrize(
+    "hook",
+    [
+        "get_requires_for_build_wheel",
+        "get_requires_for_build_editable",
+        "get_requires_for_build_sdist",
+        "build_sdist",
+    ],
+)
+def test_query_and_sdist_delegate_failure_restores_caller_environment(
+    project,
+    tmp_path,
+    monkeypatch,
+    hook,
+):
+    """A backend/plugin failure cannot leak temporary environment changes."""
+
+    def failed(*args, **kwargs):
+        os.environ["ASHIBA_FIXTURE_TEMPORARY"] = "temporary"
+        os.environ.pop("PATH", None)
+        raise RuntimeError("external backend/plugin failed")
+
+    monkeypatch.setattr(delegate, hook, failed)
+    previous = dict(os.environ)
+    with pytest.raises(RuntimeError, match="external backend/plugin failed"):
+        if hook == "build_sdist":
+            getattr(build, hook)(str(tmp_path / "sdist"))
+        else:
+            getattr(build, hook)()
+    assert_environment_restored(previous)
+
+
+@pytest.mark.req("SP-ASHIBA-015")
+def test_project_build_directory_is_preserved(native_project, tmp_path):
+    """The build directory declared in pyproject persists after a wheel build."""
+    directory = tmp_path / "project-native"
+    pyproject = native_project / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text().replace(
+            "[tool.scikit-build]\n",
+            f"[tool.scikit-build]\nbuild-dir = {json.dumps(str(directory))}\n",
+        )
+    )
+    name = build.build_wheel(str(tmp_path / "dist"))
+    assert (tmp_path / "dist" / name).is_file()
+    assert (directory / "CMakeCache.txt").is_file()
+    assert list((tmp_path / "output").rglob("conan_toolchain.cmake"))
+
+
+@pytest.mark.req("SP-ASHIBA-013")
+@pytest.mark.req("SP-ASHIBA-015")
+def test_project_toolchain_definition_avoids_second_install(
+    native_project,
+    tmp_path,
+    monkeypatch,
+):
+    """A project-level toolchain definition is reused without another install."""
+    result = build.prepare(build.load_settings(native_project))
+    pyproject = native_project / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text().replace(
+            "[tool.scikit-build]\n",
+            "[tool.scikit-build]\ncmake.define.CMAKE_TOOLCHAIN_FILE = "
+            + json.dumps(str(result.toolchain))
+            + "\n",
+        )
+    )
+    for name in set(os.environ) - result.environment.keys():
+        monkeypatch.delenv(name)
+    for name, value in result.environment.items():
+        monkeypatch.setenv(name, value)
+    calls = observe_processes(monkeypatch)
+    name = build.build_wheel(str(tmp_path / "dist"))
+    assert (tmp_path / "dist" / name).is_file()
+    assert result.toolchain.is_file()
+    assert not any(isinstance(c, list) and Path(c[0]).stem == "conan" for c in calls)
+
+
+def sdist_members(path):
+    """Read data and tar metadata without dropping any original archive entries."""
+    with tarfile.open(path) as archive:
+        return {
+            member.name: (
+                member.type,
+                member.mode,
+                member.mtime,
+                member.uid,
+                member.gid,
+                member.uname,
+                member.gname,
+                member.linkname,
+                member.pax_headers,
+                archive.extractfile(member).read() if member.isfile() else None,
+            )
+            for member in archive
+        }
+
+
+@pytest.fixture
+def recipe_project(project, tmp_path):
+    """An archive contains the exact Conan export plus a file Conan does not export."""
+    conan = checked_conan(
+        "2.34.0",
+        tmp_path / "seed-output",
+        environ={**os.environ, "CONAN_HOME": str(tmp_path / "seed-home")},
+    )
+    source = tmp_path / "recipes" / "sdk"
+    source.mkdir(parents=True)
+    (source / "conanfile.py").write_text(
+        "from conan import ConanFile\nclass SDK(ConanFile):\n"
+        '    name = "sdk"\n    exports = "patches/*"\n'
+    )
+    (source / "conandata.yml").write_text("sources: {}\n")
+    (source / "patches").mkdir()
+    (source / "patches" / "fix.patch").write_text("fixture patch\n")
+    (source / "not-exported.txt").write_text("must not enter the sdist\n")
+    reference = conan.export_recipe(source, "sdk/1.2.3#" + "0" * 32)
+    folder = conan.recipe_folder(reference)
+    contents = {
+        p.relative_to(folder).as_posix(): p.read_bytes()
+        for p in folder.rglob("*")
+        if p.is_file()
+    }
+    archive = tmp_path / "recipes.tgz"
+    with tarfile.open(archive, "w:gz") as destination:
+        destination.add(source, arcname="recipes/sdk")
+    (project / "conanfile.py").write_text("# consumer\n")
+    (project / "conan.lock").write_text(json.dumps({"requires": [reference]}))
+    (project / "profile").write_text("[settings]\n")
+    import hashlib
+
+    with (project / "pyproject.toml").open("a") as stream:
+        # Deliberately select output inside the source tree. The sdist hook must
+        # stage recipes in temporary storage instead of creating this directory.
+        stream.write(
+            '[tool.ashiba.purposes.wheel]\noutput = "source-output"\n'
+            "[tool.ashiba.recipes]\n"
+            f"location = {json.dumps(str(archive))}\n"
+            f'sha256 = "{hashlib.sha256(archive.read_bytes()).hexdigest()}"\n'
+            'names = ["sdk"]\ninclude-sdist = true\n'
+        )
+    return conan, reference, contents, archive
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-034")
+@pytest.mark.parametrize("cached", [False, True], ids=["from-archive", "from-cache"])
+@pytest.mark.parametrize("binding", ["default", "object", "callable"])
+def test_sdist_bundles_locked_cache_exports_without_changing_source(
+    project, recipe_project, tmp_path, monkeypatch, cached, binding
+):
+    """A real sdist carries complete locked recipes and exports them in a fresh home."""
+    conan, reference, contents, original_archive = recipe_project
+    target_home = tmp_path / ("seed-home" if cached else "build-home")
+    monkeypatch.setenv("CONAN_HOME", str(target_home))
+    if cached:
+        # Cache reuse must not depend on reading the archive.
+        original_archive.write_bytes(b"archive must not be opened")
+    baseline = delegate.build_sdist(str(tmp_path / "baseline"))
+    original_members = sdist_members(tmp_path / "baseline" / baseline)
+    before = {
+        p.relative_to(project): p.read_bytes() if p.is_file() else None
+        for p in project.rglob("*")
+    }
+    calls = observe_processes(monkeypatch)
+    previous = dict(os.environ)
+    if binding == "default":
+        hook = build.build_sdist
+    else:
+        settings = build.load_settings(project)
+        backend = build.Backend(
+            settings=(lambda config: settings) if binding == "callable" else settings
+        )
+        hook = backend.build_sdist
+    name = hook(str(tmp_path / "sdist"))
+    path = tmp_path / "sdist" / name
+    members = sdist_members(path)
+    assert {n: members[n] for n in original_members} == original_members
+    root = name.removesuffix(".tar.gz")
+    prefix = root + "/ashiba-recipes/sdk/"
+    included = {
+        n.removeprefix(prefix): data[-1]
+        for n, data in members.items()
+        if n.startswith(prefix) and data[-1] is not None
+    }
+    target_conan = checked_conan(
+        "2.34.0",
+        tmp_path / "check-output",
+        environ={**os.environ, "CONAN_HOME": str(target_home)},
+    )
+    folder = target_conan.recipe_folder(reference)
+    assert included == {
+        p.relative_to(folder).as_posix(): p.read_bytes()
+        for p in folder.rglob("*")
+        if p.is_file()
+    }
+    assert {n: data for n, data in included.items() if n != "conanmanifest.txt"} == {
+        n: data for n, data in contents.items() if n != "conanmanifest.txt"
+    }
+    assert len(members) > len(original_members)
+    assert before == {
+        p.relative_to(project): p.read_bytes() if p.is_file() else None
+        for p in project.rglob("*")
+    }
+    assert not any(
+        c[1] in ("install", "source") or Path(c[0]).stem == "gh" for c in calls
+    )
+    assert_environment_restored(previous)
+    extracted = tmp_path / "unpacked"
+    with tarfile.open(path) as archive:
+        archive.extractall(extracted, filter="data")
+    original_archive.unlink()
+    unpacked = extracted / root
+    from dataclasses import replace
+
+    settings = build.load_settings(unpacked)
+    result = build.prepare(
+        replace(
+            settings,
+            stage="recipes",
+            output=tmp_path / "rebuilt-output",
+            conan_home=tmp_path / "fresh-home",
+            package_storage=tmp_path / "fresh-packages",
+        )
+    )
+    assert result.recipe_references == (reference,)
+    assert (
+        result.recipe_folders["sdk"] / "patches/fix.patch"
+    ).read_text() == "fixture patch\n"
+    assert not any(c[1] == "source" or Path(c[0]).stem == "gh" for c in calls)
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.parametrize("declaration", [False, True])
+def test_sdist_without_inclusion_is_the_unmodified_backend_archive(
+    project, tmp_path, monkeypatch, declaration
+):
+    """No inclusion request leaves the backend archive bytes and behavior unchanged."""
+    if declaration:
+        with (project / "pyproject.toml").open("a") as stream:
+            stream.write("[tool.ashiba.recipes]\ninclude-sdist = false\n")
+    calls = observe_processes(monkeypatch)
+    baseline = delegate.build_sdist(str(tmp_path / "baseline"))
+    name = build.build_sdist(str(tmp_path / "sdist"))
+    assert (tmp_path / "sdist" / name).read_bytes() == (
+        tmp_path / "baseline" / baseline
+    ).read_bytes()
+    assert calls == []
+
+
+@pytest.mark.req("SP-ASHIBA-013")
+@pytest.mark.req("SP-ASHIBA-015")
+@pytest.mark.parametrize("source", ["cmake.args", "CMAKE_ARGS"])
+@pytest.mark.parametrize("form", ["joined", "separate", "typed", "separate-typed"])
+def test_cmake_argument_toolchain_is_used_without_another_install(
+    native_project,
+    tmp_path,
+    monkeypatch,
+    source,
+    form,
+):
+    """CMake arguments reuse the caller's toolchain, including typed/split defines."""
+    prepared = build.prepare(build.load_settings(native_project))
+    # Keep the caller's host tools: a supplied toolchain exempts this build
+    # from preparing CMake/Ninja through Conan.
+    monkeypatch.setenv("ASHIBA_FIXTURE_ENV", "from-conan")
+    for tool in ("cmake", "ninja"):
+        assert (
+            not Path(shutil.which(tool))
+            .resolve()
+            .is_relative_to(prepared.package_storage)
+        )
+    toolchain = tmp_path / "caller toolchain.cmake"
+    toolchain.write_text(
+        f'include("{prepared.toolchain.as_posix()}")\n'
+        'set(ASHIBA_CALLER_TOOLCHAIN "from-args" CACHE STRING "")\n'
+    )
+    define = "CMAKE_TOOLCHAIN_FILE" + (":FILEPATH" if "typed" in form else "")
+    value = f"{define}={toolchain}"
+    arguments = ["-D", value] if "separate" in form else ["-D" + value]
+    directory = tmp_path / "native"
+    config = {"build-dir": str(directory)}
+    if source == "cmake.args":
+        config[source] = arguments
+    else:
+        monkeypatch.setenv(source, shlex.join(arguments))
+    calls = observe_processes(monkeypatch)
+    name = build.build_wheel(str(tmp_path / "dist"), config)
+    assert (tmp_path / "dist" / name).is_file()
+    assert sum(isinstance(c, list) and c[1:2] == ["install"] for c in calls) == 0
+    cache = (directory / "CMakeCache.txt").read_text()
+    assert "ASHIBA_CALLER_TOOLCHAIN:STRING=from-args" in cache
+    assert toolchain.is_file()
+
+
+@pytest.mark.req("SP-ASHIBA-005")
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.req("SP-ASHIBA-013")
+@pytest.mark.parametrize("omitted", ["cmake", "ninja", "both"])
+def test_preparation_rejects_host_native_tools_outside_conan_packages(
+    native_project,
+    tmp_path,
+    monkeypatch,
+    omitted,
+):
+    """A host tool cannot replace a missing tool requirement in a Conan build."""
+    recipe = native_project / "conanfile.py"
+    if omitted == "both":
+        declaration = ""
+    else:
+        retained = "ninja" if omitted == "cmake" else "cmake"
+        declaration = f'    tool_requires = "{retained}/1.0"\n'
+    recipe.write_text(
+        recipe.read_text().replace(
+            '    tool_requires = "cmake/1.0", "ninja/1.0"\n',
+            declaration,
+        )
+    )
+    for name in ("cmake", "ninja"):
+        executable = shutil.which(name)
+        assert executable
+        assert not Path(executable).resolve().is_relative_to(tmp_path / "home" / "p")
+    # Keep the fixture's unrelated CMake environment guard satisfied even when
+    # no tool package contributes an environment variable.
+    monkeypatch.setenv("ASHIBA_FIXTURE_ENV", "from-conan")
+    previous = dict(os.environ)
+    directory = tmp_path / "native"
+    with pytest.raises(AshibaError) as caught:
+        build.build_wheel(str(tmp_path / "dist"), {"build-dir": str(directory)})
+    assert "tool_requires" in caught.value.next_action
+    assert "CMake" in caught.value.next_action
+    assert "Ninja" in caught.value.next_action
+    assert list((tmp_path / "output").rglob("conan_toolchain.cmake"))
+    assert not (directory / "CMakeCache.txt").exists()
+    assert_environment_restored(previous)
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.parametrize("difference", ["version", "revision"])
+def test_sdist_rejects_different_locked_references_before_creating_archive(
+    project, recipe_project, tmp_path, monkeypatch, difference
+):
+    """A cache with two locked recipes cannot produce an incomplete successful sdist."""
+    conan, first, _, _ = recipe_project
+    source = tmp_path / "recipes" / "sdk"
+    if difference == "revision":
+        with (source / "conanfile.py").open("a") as stream:
+            stream.write("# other revision\n")
+    version = "2.0" if difference == "version" else "1.2.3"
+    second = conan.export_recipe(source, f"sdk/{version}#" + "0" * 32)
+    assert (first.split("#")[1] == second.split("#")[1]) is (difference == "version")
+    (project / "conan.lock").write_text(
+        json.dumps({"requires": [first], "build_requires": [second]})
+    )
+    monkeypatch.setenv("CONAN_HOME", conan.environment["CONAN_HOME"])
+    calls = observe_processes(monkeypatch)
+    output = tmp_path / "sdist"
+    with pytest.raises(AshibaError) as caught:
+        build.build_sdist(str(output))
+    error = caught.value
+    assert error.operation == "read recipe lock"
+    assert "sdk" in error.reason
+    assert first in error.reason and second in error.reason
+    assert "lock" in error.next_action and "recipes.names" in error.next_action
+    assert not any(command[1] in ("export", "install", "source") for command in calls)
+    assert not any(Path(command[0]).stem == "gh" for command in calls)
+    assert not output.exists()
