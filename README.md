@@ -16,7 +16,7 @@ requirements and put the wrapper on `backend-path`:
 
 ```toml
 [build-system]
-requires = ["ashiba==0.5.0", "conan==2.34.0", "scikit-build-core>=1.1,<2"]
+requires = ["ashiba==0.6.0", "conan==2.34.0", "scikit-build-core>=1.1,<2"]
 build-backend = "backend"
 backend-path = ["_build"]
 
@@ -24,7 +24,6 @@ backend-path = ["_build"]
 consumer = "conanfile.py"
 lockfile = "conan.lock"
 host-profile = "./profiles/host"
-build-profile = "./profiles/build"
 output = "build/ashiba"
 ```
 
@@ -329,7 +328,6 @@ conan-version = "2.34.0"
 consumer = "conanfile.py"
 lockfile = "conan.lock"
 host-profile = "./profiles/host"
-build-profile = "./profiles/build"
 output = "build/ashiba"
 ```
 
@@ -344,7 +342,7 @@ cache directories are created during preparation, not while reading settings.
 | `consumer` | Required path to the Conan consumer file or directory. |
 | `lockfile` | Required path to the Conan lockfile. |
 | `host-profile` | Required host profile name or file path. |
-| `build-profile` | Required build profile name or file path. |
+| `build-profile` | Optional build profile name or file path; defaults to the selected host profile. |
 | `output` | Required preparation output directory. |
 | `mode` | `development` (default), `offline`, or `release`. |
 | `stage` | `all` (default), `recipes`, `fetch`, or `install`. |
@@ -360,6 +358,13 @@ cache directories are created during preparation, not while reading settings.
 | `conan-version` | Exact `X.Y.Z`, required only in `ashiba.toml`. Python projects use one `conan==X.Y.Z` in `[build-system].requires` instead. |
 | `purposes` | Tables named `wheel`, `cpp`, and `test` that override settings for that purpose. |
 | `platforms` | Tables named `linux-x86_64` and `windows-x86_64` that override settings for the running platform. Allowed at the base and inside each purpose table. |
+
+When `build-profile` is absent from all inputs, ashiba uses the host profile
+selected after applying argument, environment, purpose, and platform precedence.
+To change both profiles with `ASHIBA_HOST_PROFILE` or `--host-profile`, omit
+`build-profile` from the file, including purpose and platform tables. An explicit
+build profile keeps its normal priority: changing only the host profile leaves
+a build profile declared in the file unchanged.
 
 Purpose and platform tables may override every setting except `conan-version`.
 Tables such as `options`, `conf`, `recipes`, and `binaries` replace the entire
@@ -515,6 +520,13 @@ Consumers using another remote must declare its name when upgrading to 0.4.0.
 This selection applies to dependency graphs, binary restoration, and
 `conan install`; it does not enable remote binary downloads in release mode.
 
+After validating the selection, ashiba updates `recipes-only` only for declared,
+enabled remotes whose current value differs from the requested binary policy.
+Undeclared and disabled remotes keep their settings. A repeated selection with
+the same policy does not run `conan remote update`. Changes in the default user
+home are announced only when a remote actually needs updating. Offline mode
+and the `recipes` stage skip remote validation and updates.
+
 | Stage | Operations |
 | --- | --- |
 | `recipes` | Check the Conan CLI and export declared locked recipes; no binary restoration or install. In offline mode, use cached locked recipes. |
@@ -533,26 +545,70 @@ toolchain. Preparation writes outside the source directory by default. To
 request Conan user presets in the source directory, explicitly set
 `conf = { "tools.cmake.cmaketoolchain:user_presets" = "CMakeUserPresets.json" }`.
 
+### Keep GitHub credentials out of a container build
+
+Run `fetch` on a host with `gh` authentication, then run `install` in the
+container. The container needs neither `gh` nor a token. Create a new Conan home
+and package storage for each job and mount both at the same absolute paths:
+
+```sh
+job=/absolute/path/to/new-job-directory
+mkdir -p "$job/home" "$job/packages"
+export ASHIBA_MODE=release ASHIBA_BASELINE=/absolute/path/to/baseline.json
+export ASHIBA_CONAN_HOME="$job/home" ASHIBA_PACKAGE_STORAGE="$job/packages"
+
+ashiba prepare /absolute/path/to/project --purpose wheel --stage fetch --output "$job/fetch"
+
+docker run --rm \
+  --volume "$job:$job" \
+  --volume /absolute/path/to/project:/absolute/path/to/project:ro \
+  --volume "$ASHIBA_BASELINE:$ASHIBA_BASELINE:ro" \
+  --env ASHIBA_MODE --env ASHIBA_BASELINE \
+  --env ASHIBA_CONAN_HOME --env ASHIBA_PACKAGE_STORAGE \
+  --env ASHIBA_STAGE=install --env ASHIBA_OUTPUT="$job/install" \
+  build-image uv build --wheel --out-dir "$job/dist" /absolute/path/to/project
+```
+
+Mount every build input. If the C++ sources are beside the Python project, mount
+their common parent directory instead of the project directory.
+
+Use the same purpose, profiles, options, and conf for both stages. The command
+defaults to the `cpp` purpose, while wheel hooks use `wheel`. Write compiler
+settings explicitly in the profiles so that the host and container resolve the
+same packages.
+
+`fetch` verifies the recipe archive, binary catalog, and binary archives on the
+host; `install` does not verify the archives again. Dependencies without a
+matching binary are built in the container and can still need network access for
+their public sources. Check `restore.json` from `fetch` and
+`install-graph.json` from `install` to see which packages were restored or built.
+
 ## Command and environment variables
 
 Install the tools for a standalone C++ project, then prepare its `ashiba.toml`:
 
 ```sh
-uv tool install ashiba==0.5.0
+uv tool install ashiba==0.6.0
 uv tool install conan==2.34.0
 ashiba prepare . --purpose cpp --stage all
 ```
 
 `ashiba prepare [project]` accepts a directory or explicit configuration file;
 `project` defaults to `.`. `--purpose` accepts `cpp` (default), `wheel`, or `test`.
-`--help` describes the complete command. Build choices are:
+`ashiba prepare --help` describes the complete command.
+
+`ashiba --version` prints the installed version as one line, `ashiba <version>`,
+and exits with `0`. It needs no configuration file or Conan CLI, so a build can
+record the ashiba version it used.
+
+Build choices for `ashiba prepare` are:
 
 | Argument | Environment variable | Values |
 | --- | --- | --- |
 | `--mode` | `ASHIBA_MODE` | `development`, `offline`, `release`; `--offline` and `--release` are aliases. |
 | `--stage` | `ASHIBA_STAGE` | `recipes`, `fetch`, `install`, `all`. |
 | `--host-profile` | `ASHIBA_HOST_PROFILE` | Host profile name or path. |
-| `--build-profile` | `ASHIBA_BUILD_PROFILE` | Build profile name or path. |
+| `--build-profile` | `ASHIBA_BUILD_PROFILE` | Build profile name or path; uses the selected host profile when absent from all inputs. |
 | `--output` | `ASHIBA_OUTPUT` | Output directory. |
 | `--baseline` | `ASHIBA_BASELINE` | Accepted binary baseline file. |
 | `--conan-home` | `ASHIBA_CONAN_HOME` | Conan home directory. |
@@ -569,12 +625,33 @@ is an explicit argument, not an `ASHIBA_*` variable.
 Without an explicit Conan home, preparation uses `CONAN_HOME` if set, otherwise
 `output/home`. Package storage defaults to `<explicit Conan home>/p` or
 `<CONAN_HOME>/p`; without either home selection it defaults to `output/packages`.
+
+Ashiba asks Conan for the selected home's effective package storage. When its
+resolved absolute path equals the selected storage, ashiba leaves `global.conf`
+unchanged, including its modification time. Otherwise it writes
+`core.cache:storage_path` so the binary importer and later Conan operations use
+the selected storage. Conan cannot start when the existing setting names an
+unusable directory. Preparation then stops at the Conan version check without
+changing `global.conf`. The error names that file and asks you to correct or
+remove `core.cache:storage_path` or select another home; it also gives the CLI
+installation command in case the home configuration is valid. Existing storage
+settings do not change the defaults above. This supports sequential use of a
+shared home; Conan's cache does not support concurrent use of the same home.
+
 Reuse the paths returned by the first stage when splitting preparation:
 
 ```sh
 ashiba prepare . --stage fetch --conan-home build/cache/home --package-storage build/cache/packages
 ashiba prepare . --stage install --conan-home build/cache/home --package-storage build/cache/packages
 ```
+
+On Windows, ashiba puts the directory of the Python running it first on the
+`PATH` of the Conan processes it starts. Dependency builds that start `python`,
+such as those using ConanCenter's Meson package, therefore work from a cmd
+whose `PATH` has no `python`. ashiba still selects the Conan CLI from the caller's
+`PATH`. The caller's environment, the environment returned by preparation, and
+the generated activation scripts do not gain this entry. Linux keeps the
+caller's `PATH` for Conan.
 
 On success, the command prints JSON with `output`, `toolchain`, `conan_home`,
 `package_storage`, `restore_report`, `install_graph`, `built_packages`, and

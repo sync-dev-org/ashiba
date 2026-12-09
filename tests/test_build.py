@@ -78,7 +78,7 @@ def observe_processes(monkeypatch):
 
 
 @pytest.fixture
-def native_project(project, tmp_path, monkeypatch):
+def native_project(project, tmp_path, monkeypatch, run_conan):
     """Package local CMake/Ninja launchers in a real, test-private Conan cache."""
     conan = checked_conan(
         "2.34.0",
@@ -117,7 +117,7 @@ def native_project(project, tmp_path, monkeypatch):
             '        self.buildenv_info.define("INCLUDE", "fixture-msvc-include")\n'
             '        self.buildenv_info.define("LIB", "fixture-msvc-lib")\n'
         )
-        subprocess.run(
+        run_conan(
             [
                 conan.executable,
                 "create",
@@ -139,7 +139,7 @@ def native_project(project, tmp_path, monkeypatch):
         '    tool_requires = "cmake/1.0", "ninja/1.0"\n'
         '    generators = "CMakeToolchain", "VirtualBuildEnv"\n'
     )
-    subprocess.run(
+    run_conan(
         [
             conan.executable,
             "lock",
@@ -282,6 +282,41 @@ def test_native_build_uses_one_install_and_restores_environment(
             assert any(n.endswith(".so") for n in wheel.namelist())
     assert_environment_restored(previous)
     assert not (native_project / "CMakeUserPresets.json").exists()
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-042")
+@pytest.mark.parametrize("hook", ["build_wheel", "build_editable"])
+@pytest.mark.parametrize(
+    "python_project", [True, False], ids=["pyproject", "standalone"]
+)
+def test_build_hook_installs_with_the_host_profile_when_build_profile_is_omitted(
+    native_project, tmp_path, monkeypatch, hook, python_project
+):
+    """Wheel hooks pass the final host profile to both real Conan install contexts."""
+    (native_project / "env-host").write_bytes((native_project / "profile").read_bytes())
+    config = native_project / "pyproject.toml"
+    contents, inputs = config.read_text().split("[tool.ashiba]\n")
+    inputs = inputs.replace('build-profile = "./profile"\n', "")
+    if python_project:
+        config.write_text(contents + "[tool.ashiba]\n" + inputs)
+    else:
+        config.write_text(contents)
+        (native_project / "ashiba.toml").write_text(
+            'conan-version = "2.34.0"\n' + inputs
+        )
+    monkeypatch.setenv("ASHIBA_HOST_PROFILE", "./env-host")
+    calls = observe_processes(monkeypatch)
+    result = getattr(build, hook)(str(tmp_path / "dist"))
+    assert (tmp_path / "dist" / result).is_file()
+    installs = [
+        call for call in calls if isinstance(call, list) and call[1:2] == ["install"]
+    ]
+    (install,) = installs
+    for role in ("host", "build"):
+        assert install[install.index(f"--profile:{role}") + 1] == str(
+            native_project / "env-host"
+        )
 
 
 @pytest.mark.req("SP-ASHIBA-036")

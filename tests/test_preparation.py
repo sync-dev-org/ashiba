@@ -33,7 +33,7 @@ def conan(tmp_path):
 
 
 @pytest.fixture
-def generated_environments(tmp_path, conan):
+def generated_environments(tmp_path, conan, run_conan):
     """Generate both environments directly with Conan, without ashiba preparation."""
     consumer = tmp_path / "separate graph"
     consumer.mkdir()
@@ -49,7 +49,7 @@ def generated_environments(tmp_path, conan):
         "[runenv]\nASHIBA_FIXTURE_RUN=from-conan-run\n"
     )
     generators = consumer / "generated environments"
-    subprocess.run(
+    run_conan(
         [
             conan.executable,
             "install",
@@ -636,7 +636,7 @@ def test_no_recipe_declaration_leaves_archive_preparation_empty(tmp_path, conan)
 
 
 @pytest.fixture
-def native_project(tmp_path, conan):
+def native_project(tmp_path, conan, run_conan):
     """Create tiny real Conan packages, profiles and a locked consumer graph."""
     profile = tmp_path / "profile"
     profile.write_text(
@@ -669,7 +669,7 @@ def native_project(tmp_path, conan):
         if name == "dependency":
             conan.export_recipe(folder, name + "/1.0#" + "0" * 32)
         else:
-            subprocess.run(
+            run_conan(
                 [
                     conan.executable,
                     "create",
@@ -694,7 +694,7 @@ def native_project(tmp_path, conan):
         "    generators = 'CMakeToolchain', 'VirtualBuildEnv'\n"
     )
     lock = tmp_path / "conan.lock"
-    subprocess.run(
+    run_conan(
         [
             conan.executable,
             "lock",
@@ -733,6 +733,64 @@ def observe_processes(monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", run)
     return calls
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-033")
+@pytest.mark.req("SP-ASHIBA-043")
+def test_sequential_outputs_share_default_storage_without_rewriting_configuration(
+    native_project, tmp_path
+):
+    """Two outputs reuse one home's binary without adding a storage setting."""
+    settings, env = native_project
+    home = Path(env["CONAN_HOME"])
+    conf = home / "global.conf"
+    assert "core.cache:storage_path=" not in conf.read_text()
+    os.utime(conf, ns=(1_600_000_000_000_000_000,) * 2)
+    before = conf.read_bytes(), conf.stat().st_mtime_ns
+    for output, binary in (("first", "Build"), ("second", "Cache")):
+        result = preparation.prepare(
+            replace(settings, output=tmp_path / output), environ=env
+        )
+        assert (conf.read_bytes(), conf.stat().st_mtime_ns) == before
+        assert result.package_storage == home / "p"
+        nodes = json.loads(result.install_graph.read_text())["graph"]["nodes"].values()
+        (dependency,) = [n for n in nodes if n.get("name") == "dependency"]
+        assert dependency["binary"] == binary
+        assert Path(dependency["package_folder"]).is_relative_to(result.package_storage)
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-033")
+@pytest.mark.req("SP-ASHIBA-043")
+@pytest.mark.parametrize("default_storage", [False, True])
+def test_different_storage_is_selected_once_then_reused_without_rewriting(
+    native_project, tmp_path, default_storage
+):
+    """A different existing setting is replaced, including when selecting home/p."""
+    settings, env = native_project
+    home = Path(env["CONAN_HOME"])
+    storage = home / "p" if default_storage else tmp_path / "selected packages"
+    if not default_storage:
+        (home / "p").rename(storage)
+    conf = home / "global.conf"
+    conf.write_text(f"core.cache:storage_path={tmp_path / 'previous packages'}\n")
+    os.utime(conf, ns=(1_600_000_000_000_000_000,) * 2)
+    previous = conf.read_bytes(), conf.stat().st_mtime_ns
+    settings = replace(settings, package_storage=storage)
+    first = preparation.prepare(settings, environ=env)
+    selected = conf.read_bytes(), conf.stat().st_mtime_ns
+    assert selected != previous
+    second = preparation.prepare(
+        replace(settings, output=tmp_path / "later output"), environ=env
+    )
+    assert (conf.read_bytes(), conf.stat().st_mtime_ns) == selected
+    for result, binary in ((first, "Build"), (second, "Cache")):
+        assert result.package_storage == storage
+        nodes = json.loads(result.install_graph.read_text())["graph"]["nodes"].values()
+        (dependency,) = [n for n in nodes if n.get("name") == "dependency"]
+        assert dependency["binary"] == binary
+        assert Path(dependency["package_folder"]).is_relative_to(result.package_storage)
 
 
 @pytest.mark.req("SP-ASHIBA-038")
@@ -778,6 +836,35 @@ def test_prepare_installs_once_and_returns_complete_generated_environment(
     assert env == before and dict(os.environ) == process_before
     assert "--lockfile-partial" not in installs[0]
     assert not any(a.startswith("--tool-requires") for a in installs[0])
+
+
+@pytest.mark.req("SP-ASHIBA-011")
+@pytest.mark.req("SP-ASHIBA-046")
+@pytest.mark.parametrize("stage", ["recipes", "fetch", "install"])
+def test_python_added_for_windows_conan_is_absent_from_the_returned_environment(
+    native_project, tmp_path, monkeypatch, stage
+):
+    """The PATH entry for Conan's children on Windows does not reach later builds."""
+    settings, env = native_project
+    settings = replace(
+        settings, stage=stage, package_storage=Path(env["CONAN_HOME"]) / "p"
+    )
+    python = str(tmp_path / "running python")
+    launched = []
+
+    def windows_conan(version, output, *, environ=None):
+        conan = checked_conan(version, output, environ=environ)
+        path = os.pathsep.join([python, conan.environment["PATH"]])
+        launched.append(path)
+        return replace(conan, environment={**conan.environment, "PATH": path})
+
+    monkeypatch.setattr(preparation, "checked_conan", windows_conan)
+    result = preparation.prepare(settings, environ=env)
+    assert launched == [os.pathsep.join([python, env["PATH"]])]
+    path = result.environment["PATH"]
+    assert python not in path.split(os.pathsep)
+    assert path.endswith(env["PATH"])
+    assert result.environment["CONAN_HOME"] == env["CONAN_HOME"]
 
 
 @pytest.mark.req("SP-ASHIBA-009")
@@ -840,7 +927,7 @@ def test_supplied_toolchain_is_returned_without_starting_conan(
 @pytest.mark.parametrize("mode", ["development", "release"])
 @pytest.mark.parametrize("tool", ["cmake", "ninja"])
 def test_missing_tools_stop_before_install_instead_of_building_from_source(
-    native_project, mode, tool, monkeypatch
+    native_project, mode, tool, monkeypatch, run_conan
 ):
     """Missing CMake/Ninja binaries never fall back to a source build or host tool."""
     settings, env = native_project
@@ -855,7 +942,7 @@ def test_missing_tools_stop_before_install_instead_of_building_from_source(
                 "example/dependencies", "binary-v1", "a" * 40, catalog_sha256="b" * 64
             ),
         )
-    subprocess.run(
+    run_conan(
         ["conan", "remove", f"{tool}/1.0:*", "-c"],
         env=env,
         capture_output=True,
@@ -885,11 +972,11 @@ def test_remote_binary_choice_is_rejected_outside_development(native_project, mo
 
 
 @pytest.fixture
-def binary_job(native_project, tmp_path, monkeypatch):
+def binary_job(native_project, tmp_path, monkeypatch, run_conan):
     """Replace authenticated retrieval; the fetched fixture uses real cache restore."""
     settings, env = native_project
     source = tmp_path / "dependency"
-    subprocess.run(
+    run_conan(
         [
             "conan",
             "create",
@@ -906,14 +993,17 @@ def binary_job(native_project, tmp_path, monkeypatch):
         check=True,
     )
     archive = tmp_path / "binary.tgz"
-    subprocess.run(
+    # Conan writes pkglist.json directly in the temporary directory while saving.
+    temporary = tmp_path / "conan-save"
+    temporary.mkdir()
+    run_conan(
         ["conan", "cache", "save", "dependency/1.0:*", "--file", str(archive)],
-        env=env,
+        env={**env, "TMPDIR": str(temporary)},
         capture_output=True,
         text=True,
         check=True,
     )
-    subprocess.run(
+    run_conan(
         ["conan", "remove", "dependency/1.0:*", "-c"],
         env=env,
         capture_output=True,
@@ -1013,10 +1103,10 @@ def binary_job(native_project, tmp_path, monkeypatch):
     return settings, env, state, token
 
 
-def add_local_remote(conan, directory, name):
+def add_local_remote(conan, directory, name, run_conan):
     """Register a real filesystem recipes index without network access."""
     (directory / "recipes").mkdir(parents=True)
-    subprocess.run(
+    run_conan(
         [conan.executable, "remote", "add", "--force", "--", name, str(directory)],
         env=conan.environment,
         capture_output=True,
@@ -1025,11 +1115,11 @@ def add_local_remote(conan, directory, name):
     )
 
 
-def configure_remote_recipe(settings, conan, tmp_path, names, location):
+def configure_remote_recipe(settings, conan, tmp_path, names, location, run_conan):
     """Put one locked recipe in a local remote and remove its cached export."""
     directories = {name: tmp_path / f"remote-{i}" for i, name in enumerate(names)}
     for name, directory in directories.items():
-        add_local_remote(conan, directory, name)
+        add_local_remote(conan, directory, name, run_conan=run_conan)
     folder = directories[location] / "recipes" / "remoteonly" / "all"
     folder.mkdir(parents=True)
     (folder / "conanfile.py").write_text(
@@ -1045,7 +1135,7 @@ def configure_remote_recipe(settings, conan, tmp_path, names, location):
     settings.consumer.write_text(
         settings.consumer.read_text().replace("dependency/1.0", "remoteonly/1.0")
     )
-    subprocess.run(
+    run_conan(
         [conan.executable, "remove", "remoteonly/1.0", "-c"],
         env=conan.environment,
         capture_output=True,
@@ -1057,6 +1147,7 @@ def configure_remote_recipe(settings, conan, tmp_path, names, location):
 
 @pytest.mark.req("SP-ASHIBA-037")
 @pytest.mark.req("SP-ASHIBA-033")
+@pytest.mark.req("SP-ASHIBA-043")
 @pytest.mark.parametrize("mode", ["development", "release"])
 @pytest.mark.parametrize(
     ("declared", "location", "succeeds"),
@@ -1070,7 +1161,7 @@ def configure_remote_recipe(settings, conan, tmp_path, names, location):
     ],
 )
 def test_online_preparation_limits_recipe_resolution_to_declared_remotes(
-    binary_job, conan, tmp_path, mode, declared, location, succeeds
+    binary_job, conan, tmp_path, mode, declared, location, succeeds, run_conan
 ):
     """Graph, restore and install share names and cannot fetch from other remotes."""
     settings, env, state, _ = binary_job
@@ -1080,6 +1171,7 @@ def test_online_preparation_limits_recipe_resolution_to_declared_remotes(
         tmp_path,
         tuple(dict.fromkeys(("conancenter", "extra", *(declared or ())))),
         location,
+        run_conan=run_conan,
     )
     settings = replace(settings, mode=mode, options={})
     if declared is not None:
@@ -1107,7 +1199,7 @@ def test_online_preparation_limits_recipe_resolution_to_declared_remotes(
         ) == (declared or ("conancenter",))
         assert "--no-remote" not in arguments
     remotes = json.loads(
-        subprocess.run(
+        run_conan(
             [conan.executable, "remote", "list", "--format=json"],
             env=env,
             capture_output=True,
@@ -1115,20 +1207,29 @@ def test_online_preparation_limits_recipe_resolution_to_declared_remotes(
             check=True,
         ).stdout
     )
-    assert all(remote["enabled"] and remote["recipes_only"] for remote in remotes)
+    assert all(
+        remote["enabled"]
+        and remote["recipes_only"] == (remote["name"] in settings.remotes)
+        for remote in remotes
+    )
 
 
 @pytest.mark.req("SP-ASHIBA-037")
 @pytest.mark.parametrize("operation", ["graph", "restore", "install"])
 @pytest.mark.parametrize("declared", [None, ("team",), ("team", "backup")])
 def test_declared_remotes_exclude_recipes_from_other_remotes(
-    binary_job, conan, tmp_path, monkeypatch, operation, declared
+    binary_job, conan, tmp_path, monkeypatch, operation, declared, run_conan
 ):
     """Each retrieval operation uses only declared remotes, including the default."""
     settings, env, state, _ = binary_job
     names = declared or settings.remotes
     reference = configure_remote_recipe(
-        settings, conan, tmp_path, ("conancenter", *names, "team-extra"), "team-extra"
+        settings,
+        conan,
+        tmp_path,
+        ("conancenter", *names, "team-extra"),
+        "team-extra",
+        run_conan=run_conan,
     )
     settings = replace(
         settings,
@@ -1216,14 +1317,25 @@ def test_declared_remotes_exclude_recipes_from_other_remotes(
     ],
 )
 def test_remote_selection_mismatch_stops_before_any_retrieval(
-    binary_job, conan, tmp_path, monkeypatch, mode, declared, other, windows, unmatched
+    binary_job,
+    conan,
+    tmp_path,
+    monkeypatch,
+    mode,
+    declared,
+    other,
+    windows,
+    unmatched,
+    run_conan,
 ):
     """Unintended matches or unmatched declarations stop all dependency work."""
     settings, env, state, _ = binary_job
     names = tuple(
         dict.fromkeys(("conancenter", *declared, *((other,) if other else ())))
     )
-    reference = configure_remote_recipe(settings, conan, tmp_path, names, declared[0])
+    reference = configure_remote_recipe(
+        settings, conan, tmp_path, names, declared[0], run_conan=run_conan
+    )
     settings = replace(
         settings,
         mode=mode,
@@ -1273,13 +1385,15 @@ def test_remote_selection_mismatch_stops_before_any_retrieval(
 @pytest.mark.parametrize("mode", ["development", "release"])
 @pytest.mark.parametrize("status", ["missing", "disabled"])
 def test_unavailable_declared_remotes_stop_before_graph_or_restore(
-    binary_job, conan, tmp_path, mode, status
+    binary_job, conan, tmp_path, mode, status, run_conan
 ):
     """An absent or disabled declared name fails before any dependency resolution."""
     settings, env, state, _ = binary_job
     if status == "disabled":
-        add_local_remote(conan, tmp_path / "unavailable", "unavailable")
-        subprocess.run(
+        add_local_remote(
+            conan, tmp_path / "unavailable", "unavailable", run_conan=run_conan
+        )
+        run_conan(
             [conan.executable, "remote", "disable", "unavailable"],
             env=env,
             capture_output=True,
@@ -1304,12 +1418,12 @@ def test_unavailable_declared_remotes_stop_before_graph_or_restore(
 @pytest.mark.parametrize("mode", ["development", "release"])
 @pytest.mark.parametrize("missing_tool", ["cmake", "ninja", None])
 def test_fetch_checks_release_tool_binaries_after_recording_restore(
-    binary_job, mode, missing_tool
+    binary_job, mode, missing_tool, run_conan
 ):
     """Release fetch requires cached tools and preserves restoration on failure."""
     settings, env, state, _ = binary_job
     if missing_tool:
-        subprocess.run(
+        run_conan(
             ["conan", "remove", f"{missing_tool}/1.0:*", "-c"],
             env=env,
             capture_output=True,
@@ -1340,16 +1454,28 @@ def test_fetch_checks_release_tool_binaries_after_recording_restore(
 @pytest.mark.req("SP-ASHIBA-033")
 @pytest.mark.parametrize("staged", [False, True])
 @pytest.mark.parametrize("mode", ["development", "release"])
+@pytest.mark.parametrize("storage_choice", ["default", "explicit"])
 def test_binary_restore_and_install_share_inputs_and_reuse_archived_packages(
-    binary_job, tmp_path, staged, mode
+    binary_job, tmp_path, staged, mode, storage_choice
 ):
     """Archive restoration and installation resolve one graph across both stages."""
     settings, env, state, token = binary_job
-    settings = replace(settings, mode=mode)
+    home = Path(env["CONAN_HOME"])
+    storage = (
+        home / "p" if storage_choice == "default" else tmp_path / "custom packages"
+    )
+    if storage_choice == "explicit":
+        (home / "p").rename(storage)
+    settings = replace(
+        settings,
+        mode=mode,
+        package_storage=None if storage_choice == "default" else storage,
+    )
     if staged:
         fetched = preparation.prepare(replace(settings, stage="fetch"), environ=env)
         assert not any(c[1:2] == ["install"] for c in state["calls"])
         assert fetched.restore_report.is_file()
+        assert fetched.package_storage == storage
         result = preparation.prepare(
             replace(
                 settings,
@@ -1370,6 +1496,10 @@ def test_binary_restore_and_install_share_inputs_and_reuse_archived_packages(
         == settings.binaries.catalog_sha256
     )
     assert state["installed_dependencies"] == ["Cache"]
+    assert result.package_storage == storage
+    nodes = json.loads(result.install_graph.read_text())["graph"]["nodes"].values()
+    (dependency,) = [n for n in nodes if n.get("name") == "dependency"]
+    assert Path(dependency["package_folder"]).is_relative_to(storage)
     (install,) = [c for c in state["calls"] if c[1:2] == ["install"]]
     assert install[2 : install.index("--output-folder")] == state["graphs"][0]
     assert sum(c[1:3] == ["auth", "token"] for c in state["calls"]) == 1
@@ -1385,7 +1515,7 @@ def test_binary_restore_and_install_share_inputs_and_reuse_archived_packages(
 @pytest.mark.req("SP-ASHIBA-038")
 @pytest.mark.parametrize("missing_dependency", [False, True])
 def test_preparation_returns_graph_and_only_packages_missing_from_restoration(
-    binary_job, conan, tmp_path, missing_dependency
+    binary_job, conan, tmp_path, missing_dependency, run_conan
 ):
     """Restored binaries are omitted while an unrestored dependency is reported."""
     settings, env, state, _ = binary_job
@@ -1397,7 +1527,7 @@ def test_preparation_returns_graph_and_only_packages_missing_from_restoration(
             + "    def requirements(self):\n"
             + "        self.requires('unrestored/1.2.3')\n"
         )
-        subprocess.run(
+        run_conan(
             [
                 conan.executable,
                 "lock",
@@ -1532,7 +1662,7 @@ def test_a_tool_reference_missing_from_the_lock_is_not_added(
 @pytest.mark.req("SP-ASHIBA-032")
 @pytest.mark.parametrize("change", ["option", "version", "revision", "profile"])
 def test_changed_dependency_identity_builds_only_that_package_from_source(
-    binary_job, tmp_path, change, monkeypatch
+    binary_job, tmp_path, change, monkeypatch, run_conan
 ):
     """A package outside the restored identity builds while cached tools stay Cache."""
     settings, env, state, _ = binary_job
@@ -1557,14 +1687,14 @@ def test_changed_dependency_identity_builds_only_that_package_from_source(
             )
         else:
             recipe.write_text(content + "# deliberate revision change\n")
-        subprocess.run(
+        run_conan(
             ["conan", "export", str(recipe.parent)],
             env=env,
             capture_output=True,
             text=True,
             check=True,
         )
-        subprocess.run(
+        run_conan(
             [
                 "conan",
                 "lock",

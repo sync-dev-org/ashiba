@@ -241,7 +241,7 @@ def prepare(
         return PreparationResult(
             settings.output,
             None,
-            conan.environment,
+            MappingProxyType(build_environment(None, environ=environment)),
             home,
             storage,
             references,
@@ -287,7 +287,7 @@ def prepare(
         return PreparationResult(
             settings.output,
             None,
-            conan.environment,
+            MappingProxyType(build_environment(None, environ=environment)),
             home,
             storage,
             references,
@@ -304,7 +304,7 @@ def prepare(
             "Conan did not generate conan_toolchain.cmake",
             "enable CMakeToolchain in the consumer recipe, then run ashiba prepare",
         )
-    build_env = build_environment(generators, environ=conan.environment)
+    build_env = build_environment(generators, environ=environment)
     return PreparationResult(
         settings.output,
         generated_toolchain,

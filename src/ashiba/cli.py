@@ -5,6 +5,7 @@ import json
 import sys
 from collections.abc import Sequence
 from contextlib import redirect_stdout
+from importlib.metadata import version
 
 from ashiba.errors import AshibaError
 from ashiba.preparation import PreparationResult, prepare
@@ -31,8 +32,23 @@ class _ModeAction(argparse.Action):
         setattr(namespace, self.dest, values)
 
 
+class _VersionAction(argparse.Action):
+    # argparse's "version" action needs the text before parsing and wraps it.
+    def __call__(self, parser, namespace, values, option_string=None):
+        print(f"{parser.prog} {version('ashiba')}")
+        parser.exit()
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = _ArgumentParser(prog="ashiba", description=__doc__)
+    parser.add_argument(
+        "--version",
+        action=_VersionAction,
+        nargs=0,
+        dest=argparse.SUPPRESS,
+        default=argparse.SUPPRESS,
+        help="show the installed ashiba version and exit",
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     command = commands.add_parser(
         "prepare",
@@ -83,7 +99,10 @@ def _parser() -> argparse.ArgumentParser:
     )
     for name, description in (
         ("host-profile", "Conan host profile"),
-        ("build-profile", "Conan build profile"),
+        (
+            "build-profile",
+            "Conan build profile (uses the selected host profile when unset)",
+        ),
         ("output", "preparation output directory"),
         ("baseline", "accepted binary baseline file"),
         ("conan-home", "Conan home, also used by a later install stage"),

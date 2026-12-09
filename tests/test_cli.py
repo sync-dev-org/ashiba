@@ -6,6 +6,7 @@ import platform
 import subprocess
 import sys
 import tomllib
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
@@ -74,7 +75,7 @@ def conan_calls(processes, command):
 @pytest.mark.req("SP-ASHIBA-038")
 @pytest.mark.parametrize("stage", ["recipes", "fetch", "install", "all"])
 def test_command_reports_install_graph_and_built_packages(
-    project, stage, monkeypatch, capsys
+    project, stage, monkeypatch, capsys, run_conan
 ):
     """JSON reports the saved graph and full source-built references after install."""
     folder = project / "dependency"
@@ -85,7 +86,7 @@ def test_command_reports_install_graph_and_built_packages(
         "    package_type = 'application'\n"
     )
     environment = {**os.environ, "CONAN_HOME": str(project / "file-home")}
-    exported = subprocess.run(
+    exported = run_conan(
         [
             "conan",
             "export",
@@ -190,6 +191,40 @@ def test_build_choices_follow_arguments_then_environment_then_file(
     )
 
 
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-042")
+@pytest.mark.parametrize(
+    "python_project", [True, False], ids=["pyproject", "standalone"]
+)
+@pytest.mark.parametrize("source", ["file", "env", "arg"])
+def test_prepare_installs_with_the_host_profile_when_build_profile_is_omitted(
+    project, monkeypatch, processes, capsys, python_project, source
+):
+    """Real Conan install receives the selected host profile for both contexts."""
+    config = project / "ashiba.toml"
+    contents = config.read_text().replace('build-profile = "./file-build"\n', "")
+    if python_project:
+        config.unlink()
+        config = project / "pyproject.toml"
+        contents = (
+            '[build-system]\nrequires = ["conan==2.34.0"]\n[tool.ashiba]\n'
+            + contents.replace('conan-version = "2.34.0"\n', "")
+        )
+    config.write_text(contents)
+    arguments = ["prepare", str(project), "--stage", "install"]
+    if source != "file":
+        monkeypatch.setenv("ASHIBA_HOST_PROFILE", "./env-host")
+    if source == "arg":
+        arguments += ["--host-profile", "./arg-host"]
+    assert cli.main(arguments) == 0
+    assert json.loads(capsys.readouterr().out)["toolchain"]
+    (install,) = conan_calls(processes, ["install"])
+    for role in ("host", "build"):
+        assert install[install.index(f"--profile:{role}") + 1] == str(
+            project / f"{source}-host"
+        )
+
+
 @pytest.mark.req("SP-ASHIBA-009")
 @pytest.mark.req("SP-ASHIBA-014")
 @pytest.mark.parametrize("mode", ["development", "offline", "release"])
@@ -213,9 +248,21 @@ def test_mode_argument_overrides_the_environment_and_selects_install_policy(
 @pytest.mark.req("SP-ASHIBA-014")
 @pytest.mark.parametrize("remote", [False, True])
 def test_remote_binary_switch_can_override_both_boolean_values(
-    project, remote, monkeypatch, processes, capsys
+    project, remote, monkeypatch, capsys, run_conan
 ):
-    """Explicit enable and disable switches override ASHIBA_REMOTE_BINARIES."""
+    """Either switch changes a remote that already has the environment's policy."""
+    environment = {**os.environ, "CONAN_HOME": str(project / "file-home")}
+
+    def conan_remote(*arguments):
+        return run_conan(
+            ["conan", "remote", *arguments],
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+
+    conan_remote("update", f"--recipes-only={remote}", "conancenter")
     monkeypatch.setenv("ASHIBA_REMOTE_BINARIES", "0" if remote else "1")
     assert (
         cli.main(
@@ -230,9 +277,9 @@ def test_remote_binary_switch_can_override_both_boolean_values(
         == 0
     )
     capsys.readouterr()
-    updates = conan_calls(processes, ["remote", "update"])
-    assert updates
-    assert all(f"--recipes-only={not remote}" in call for call in updates)
+    (conancenter,) = json.loads(conan_remote("list", "--format=json"))
+    assert conancenter["name"] == "conancenter"
+    assert conancenter["recipes_only"] is not remote
 
 
 @pytest.mark.req("SP-ASHIBA-009")
@@ -303,7 +350,7 @@ def binary_source(project, monkeypatch):
 @pytest.mark.req("SP-ASHIBA-033")
 @pytest.mark.parametrize("tool", ["cmake", "ninja"])
 def test_release_fetch_reports_missing_tools_and_keeps_restore_report(
-    project, binary_source, capsys, tool
+    project, binary_source, capsys, tool, run_conan
 ):
     """The command stops release fetch with a correction before installation."""
     calls, _ = binary_source
@@ -332,7 +379,7 @@ def test_release_fetch_reports_missing_tools_and_keeps_restore_report(
             str(project / "conan.lock"),
         ],
     ):
-        subprocess.run(
+        run_conan(
             [
                 "conan",
                 *arguments,
@@ -403,7 +450,7 @@ def test_stage_argument_selects_recipe_restore_and_install_stopping_points(
 @pytest.mark.req("SP-ASHIBA-010")
 @pytest.mark.req("SP-ASHIBA-011")
 def test_result_points_to_an_activation_script_that_applies_real_build_environment(
-    project, capsys, monkeypatch
+    project, capsys, monkeypatch, run_conan
 ):
     """A shell can apply Conan's generated tool environment without an env dump."""
     tool = project / "tool"
@@ -415,7 +462,7 @@ def test_result_points_to_an_activation_script_that_applies_real_build_environme
         "    def package_info(self):\n"
         "        self.buildenv_info.define('ASHIBA_CLI_TOOL', 'from-conan')\n"
     )
-    subprocess.run(
+    run_conan(
         [
             "conan",
             "create",
@@ -433,7 +480,7 @@ def test_result_points_to_an_activation_script_that_applies_real_build_environme
     )
     consumer = project / "conanfile.py"
     consumer.write_text(consumer.read_text() + "    tool_requires = 'cli-helper/1.0'\n")
-    subprocess.run(
+    run_conan(
         [
             "conan",
             "lock",
@@ -550,7 +597,7 @@ def test_command_reports_only_generated_build_and_run_activation_paths(
     ],
 )
 def test_failed_resolution_records_the_missing_reference_and_reports_the_log(
-    project, mode, operation, filename, capsys
+    project, mode, operation, filename, capsys, run_conan
 ):
     """A real Conan failure leaves its missing reference in the reported log."""
     reference = "unavailable-fixture/999.0"
@@ -562,7 +609,7 @@ def test_failed_resolution_records_the_missing_reference_and_reports_the_log(
     if mode == "development":
         index = project / "empty-index"
         (index / "recipes").mkdir(parents=True)
-        subprocess.run(
+        run_conan(
             ["conan", "remote", "add", "--force", "conancenter", str(index)],
             env={**os.environ, "CONAN_HOME": str(project / "file-home")},
             capture_output=True,
@@ -618,6 +665,34 @@ def test_external_failure_shows_operation_and_next_action_without_raw_output(
 
 @pytest.mark.req("SP-ASHIBA-012")
 @pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-043")
+def test_unusable_storage_in_the_selected_home_reports_the_setting_to_repair(
+    project, capsys
+):
+    """A home naming unusable storage is preserved and its repair is shown first."""
+    # A file as the parent makes the configured directory unusable on every OS.
+    blocked = project / "blocked storage"
+    blocked.write_text("not a directory")
+    conf = project / "file-home" / "global.conf"
+    conf.parent.mkdir()
+    conf.write_text(f"core.cache:storage_path={blocked / 'packages'}\n")
+    os.utime(conf, ns=(1_600_000_000_000_000_000,) * 2)
+    before = conf.read_bytes(), conf.stat().st_mtime_ns
+    assert cli.main(["prepare", str(project)]) == 1
+    assert (conf.read_bytes(), conf.stat().st_mtime_ns) == before
+    captured = capsys.readouterr()
+    assert not captured.out
+    _, next_action = captured.err.split("Next:")
+    repair, install = next_action.split("uv tool install conan==2.34.0")
+    assert str(conf) in repair
+    assert "core.cache:storage_path" in repair
+    assert "correct" in repair and "remove" in repair
+    assert "another Conan home" in repair
+    assert not install.strip()
+
+
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.req("SP-ASHIBA-014")
 def test_missing_settings_stop_before_conan_with_a_correction(
     tmp_path, processes, capsys
 ):
@@ -629,6 +704,63 @@ def test_missing_settings_stop_before_conan_with_a_correction(
     assert "ashiba.toml" in captured.err
     assert "Next:" in captured.err
     assert "Traceback" not in captured.err
+
+
+@pytest.mark.req("SP-ASHIBA-045")
+def test_version_prints_one_line_without_settings_or_conan(
+    tmp_path, processes, monkeypatch, capsys
+):
+    """The installed version is one stdout line, even in a narrow terminal."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COLUMNS", "12")
+    with pytest.raises(SystemExit) as caught:
+        cli.main(["--version"])
+    assert caught.value.code == 0
+    captured = capsys.readouterr()
+    assert captured.out == f"ashiba {version('ashiba')}\n"
+    assert captured.err == ""
+    assert not processes
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.req("SP-ASHIBA-002")
+def test_prepare_succeeds_without_installed_package_metadata(project):
+    """Preparation runs from a source tree that has no distribution metadata."""
+    source = Path(__file__).resolve().parents[1] / "src"
+    # -S leaves out site-packages, where the installed metadata is stored.
+    script = (
+        "import sys; from importlib.metadata import distributions; "
+        f"sys.path.insert(0, {str(source)!r}); "
+        "assert not list(distributions(name='ashiba')); "
+        "from ashiba.cli import main; raise SystemExit(main(sys.argv[1:]))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-S", "-c", script, "prepare", str(project)],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["output"] == str(project / "file-out")
+
+
+@pytest.mark.req("SP-ASHIBA-002")
+@pytest.mark.parametrize(
+    "arguments",
+    [[], ["--unknown-value"], ["unknown-value"], ["--version=unknown-value"]],
+    ids=["missing-command", "option", "command", "version-value"],
+)
+def test_invalid_top_level_arguments_show_the_next_action(arguments, processes, capsys):
+    """Argument errors exit with 2 and do not repeat the given values."""
+    with pytest.raises(SystemExit) as caught:
+        cli.main(arguments)
+    assert caught.value.code == 2
+    assert not processes
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "parse arguments" in captured.err
+    assert "Next: run ashiba prepare --help" in captured.err
+    assert "unknown-value" not in captured.err
 
 
 @pytest.mark.req("SP-ASHIBA-002")

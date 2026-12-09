@@ -6,6 +6,7 @@ import ntpath
 import os
 import posixpath
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -28,6 +29,65 @@ def environment(tmp_path):
     return {**os.environ, "CONAN_HOME": str(tmp_path / "home")}
 
 
+def test_failed_conan_setup_reports_command_exit_code_and_both_streams(
+    tmp_path, environment
+):
+    """A real Conan setup failure leaves both captured streams in pytest's report."""
+    recipe = tmp_path / "broken recipe"
+    recipe.mkdir()
+    (recipe / "conanfile.py").write_text(
+        "from conan import ConanFile\nimport sys\n"
+        "class Broken(ConanFile):\n"
+        "    name = 'broken'\n    version = '1.0'\n"
+        "    def export(self):\n"
+        "        print('SETUP_STDOUT_DIAGNOSTIC', file=sys.stdout)\n"
+        "        print('SETUP_STDERR_DIAGNOSTIC', file=sys.stderr)\n"
+        "        raise Exception('deliberate setup failure')\n"
+    )
+    session = tmp_path / "pytest session"
+    session.mkdir()
+    (session / "conftest.py").write_text(
+        Path(__file__).with_name("conftest.py").read_text()
+    )
+    (session / "pytest.ini").write_text("[pytest]\naddopts = -p no:tach\n")
+    (session / "test_setup.py").write_text(
+        "import pytest\n"
+        "@pytest.fixture\n"
+        "def prepared(run_conan):\n"
+        "    return run_conan(['conan', 'export', 'conanfile.py'],\n"
+        f"                     cwd={str(recipe)!r},\n"
+        "                     capture_output=True, text=True, check=True)\n"
+        "def test_prepared(prepared):\n"
+        "    pass\n"
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-c",
+            "pytest.ini",
+            "--tb=short",
+            "--color=no",
+            "--basetemp",
+            str(session / "temporary files"),
+            "test_setup.py",
+        ],
+        cwd=session,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    report = result.stdout + result.stderr
+    (tmp_path / "conan-setup-report.txt").write_text(report)
+    assert result.returncode == 1, report
+    assert "conan" in report and "export" in report and "conanfile.py" in report, report
+    assert "exit status 1" in report, report
+    assert "SETUP_STDOUT_DIAGNOSTIC" in report, report
+    assert "SETUP_STDERR_DIAGNOSTIC" in report, report
+
+
 @pytest.mark.req("SP-ASHIBA-007")
 def test_checked_conan_accepts_the_consumers_exact_cli_version(tmp_path, environment):
     """The pinned CLI is returned together with its isolated process environment."""
@@ -36,6 +96,87 @@ def test_checked_conan_accepts_the_consumers_exact_cli_version(tmp_path, environ
     assert Path(conan.executable).is_file()
     assert conan.environment["CONAN_HOME"] == environment["CONAN_HOME"]
     assert environment == before
+
+
+@pytest.fixture
+def running_python(tmp_path, environment, monkeypatch):
+    """Run ashiba from a directory outside a caller PATH that has no python."""
+    caller, running = tmp_path / "caller tools", tmp_path / "running python"
+    caller.mkdir()
+    running.mkdir()
+    (caller / "conan").symlink_to(shutil.which("conan", path=environment["PATH"]))
+    (running / "python").symlink_to(sys.executable)
+    (running / "conan").write_text("#!/bin/sh\nexit 1\n")
+    (running / "conan").chmod(0o755)
+    environment["PATH"] = os.pathsep.join([str(caller), str(tmp_path / "other tools")])
+    assert shutil.which("python", path=environment["PATH"]) is None
+    monkeypatch.setattr(sys, "executable", str(running / "python"))
+    return running
+
+
+@pytest.mark.req("SP-ASHIBA-046")
+@pytest.mark.req("SP-ASHIBA-011")
+def test_windows_conan_children_start_the_python_running_ashiba(
+    tmp_path, environment, monkeypatch, running_python
+):
+    """Conan's children find ashiba's Python first; the caller's PATH order remains."""
+    monkeypatch.setattr(gateway, "_WINDOWS", True)
+    recipe = tmp_path / "recipe"
+    recipe.mkdir()
+    (recipe / "conanfile.py").write_text(
+        "from conan import ConanFile\nimport subprocess\n"
+        "class Wrapper(ConanFile):\n"
+        "    def export(self):\n"
+        "        subprocess.run(['python', '-c', 'pass'], check=True)\n"
+    )
+    before, process = dict(environment), dict(os.environ)
+    conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
+    assert conan.export_recipe(recipe, "wrapper/1.0#" + "0" * 32).startswith(
+        "wrapper/1.0#"
+    )
+    assert conan.environment["PATH"].split(os.pathsep) == [
+        str(running_python),
+        *before["PATH"].split(os.pathsep),
+    ]
+    assert environment == before
+    assert dict(os.environ) == process
+
+
+@pytest.mark.req("SP-ASHIBA-046")
+def test_windows_conan_path_has_no_empty_entry_without_a_caller_path(
+    tmp_path, environment, monkeypatch, running_python
+):
+    """An absent PATH adds only ashiba's Python, not the current directory."""
+    monkeypatch.setattr(gateway, "_WINDOWS", True)
+    monkeypatch.setattr(os, "defpath", environment.pop("PATH"))
+    conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
+    assert conan.environment["PATH"] == str(running_python)
+    assert "PATH" not in environment
+
+
+@pytest.mark.req("SP-ASHIBA-007")
+@pytest.mark.req("SP-ASHIBA-046")
+@pytest.mark.parametrize("windows", [False, True], ids=["linux", "windows"])
+def test_conan_cli_is_selected_from_the_callers_path(
+    tmp_path, environment, monkeypatch, running_python, windows
+):
+    """A Conan beside ashiba's Python does not replace the caller's CLI."""
+    monkeypatch.setattr(gateway, "_WINDOWS", windows)
+    expected = shutil.which("conan", path=environment["PATH"])
+    conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
+    assert conan.executable == expected
+    assert Path(conan.executable).parent != running_python
+
+
+@pytest.mark.req("SP-ASHIBA-011")
+@pytest.mark.req("SP-ASHIBA-046")
+def test_linux_conan_path_remains_the_callers_path(
+    tmp_path, environment, monkeypatch, running_python
+):
+    """Linux keeps the caller's tool order without adding ashiba's Python."""
+    monkeypatch.setattr(gateway, "_WINDOWS", False)
+    conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
+    assert conan.environment["PATH"] == environment["PATH"]
 
 
 @pytest.mark.req("SP-ASHIBA-036")
@@ -130,9 +271,28 @@ def test_unavailable_cli_shows_the_pinned_install_command_before_fetching(
         gateway.checked_conan("2.0.0", tmp_path / "out", environ=environment)
     assert "conan==2.0.0" in caught.value.next_action
     assert "uv tool install" in caught.value.next_action
+    assert "global.conf" not in caught.value.next_action
     assert caught.value.operation == "check Conan version"
     assert all(command[1:] == ["--version"] for command in calls)
     assert bool(calls) != missing
+
+
+@pytest.mark.req("SP-ASHIBA-012")
+def test_unusable_storage_in_the_default_home_names_that_homes_configuration(
+    tmp_path, environment
+):
+    """Without CONAN_HOME, a failed launch points to the user's default Conan home."""
+    del environment["CONAN_HOME"]
+    environment.update(HOME=str(tmp_path), USERPROFILE=str(tmp_path))
+    blocked = tmp_path / "blocked storage"
+    blocked.write_text("not a directory")
+    conf = tmp_path / ".conan2" / "global.conf"
+    conf.parent.mkdir()
+    conf.write_text(f"core.cache:storage_path={blocked / 'packages'}\n")
+    with pytest.raises(AshibaError) as caught:
+        gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
+    assert caught.value.operation == "check Conan version"
+    assert str(conf) in caught.value.next_action
 
 
 @pytest.mark.req("SP-ASHIBA-007")
@@ -272,7 +432,7 @@ def test_failed_export_records_both_streams_or_reports_the_original_failure(
 
 
 @pytest.fixture
-def install_graph(tmp_path, environment):
+def install_graph(tmp_path, environment, run_conan):
     """Export a local graph with cached, host and build-context dependencies."""
     output = tmp_path / "out"
     conan = gateway.checked_conan(VERSION, output, environ=environment)
@@ -290,7 +450,7 @@ def install_graph(tmp_path, environment):
         reference = name + ("/1.0@team/stable" if name == "zeta" else "/1.0")
         references[name] = conan.export_recipe(folder, reference + "#" + "0" * 32)
         if name == "cached":
-            subprocess.run(
+            run_conan(
                 [
                     conan.executable,
                     "create",
@@ -321,7 +481,7 @@ def install_graph(tmp_path, environment):
         str(profile),
         "--no-remote",
     )
-    resolved = subprocess.run(
+    resolved = run_conan(
         [conan.executable, "graph", "info", *graph, "--format=json"],
         env=conan.environment,
         capture_output=True,
@@ -648,19 +808,19 @@ def test_activation_failure_is_sanitized(tmp_path, environment, failure, monkeyp
 @pytest.mark.req("SP-ASHIBA-009")
 @pytest.mark.req("SP-ASHIBA-033")
 def test_cache_configuration_persists_storage_and_controls_remote_binaries(
-    tmp_path, environment
+    tmp_path, environment, run_conan
 ):
     """The importer and later Conan calls share storage and recipe-only policy."""
     conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
     home = Path(environment["CONAN_HOME"])
     (home / "global.conf").write_text(
-        "core.download:parallel=2\ncore.cache:storage_path=/previous\n"
+        f"core.download:parallel=2\ncore.cache:storage_path={tmp_path / 'previous'}\n"
     )
     storage = tmp_path / "package storage"
     for allow in (False, True):
-        conan.configure_cache(storage, remote_binaries=allow)
+        conan.configure_cache(storage, remote_binaries=allow, remotes=("conancenter",))
         remotes = json.loads(
-            subprocess.run(
+            run_conan(
                 [conan.executable, "remote", "list", "--format=json"],
                 env=conan.environment,
                 capture_output=True,
@@ -677,19 +837,123 @@ def test_cache_configuration_persists_storage_and_controls_remote_binaries(
 
 
 @pytest.mark.req("SP-ASHIBA-009")
+@pytest.mark.req("SP-ASHIBA-043")
 def test_default_conan_home_remote_changes_are_announced(tmp_path, environment, capsys):
-    """An explicitly selected default user cache reports its remote policy change."""
+    """The default home reports a remote policy change only when an update is needed."""
     environment["HOME"] = str(tmp_path)
     environment["CONAN_HOME"] = str(tmp_path / ".conan2")
     conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
-    conan.configure_cache(tmp_path / "packages", remote_binaries=False)
-    output = capsys.readouterr().out
-    assert "remote" in output and str(tmp_path / ".conan2") in output
+    for attempt in range(2):
+        conan.configure_cache(
+            tmp_path / "packages", remote_binaries=False, remotes=("conancenter",)
+        )
+        output = capsys.readouterr().out
+        if attempt == 0:
+            assert "remote" in output and str(tmp_path / ".conan2") in output
+        else:
+            assert output == ""
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-033")
+@pytest.mark.req("SP-ASHIBA-043")
+@pytest.mark.parametrize("value", ["plain", "normalized", "template"])
+def test_matching_effective_storage_preserves_existing_configuration(
+    tmp_path, environment, value
+):
+    """Equivalent storage leaves the configuration bytes and time alone."""
+    conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
+    home = Path(environment["CONAN_HOME"])
+    storage = tmp_path / "package storage"
+    storage.mkdir()
+    configured = {
+        "plain": str(storage),
+        "normalized": str(storage / ".." / storage.name),
+        "template": (
+            '{{ os.path.join(os.getenv("CONAN_HOME"), "..", "package storage") }}'
+        ),
+    }[value]
+    conf = home / "global.conf"
+    conf.write_text(
+        "# Keep the user's formatting and other settings.\n"
+        "core.download:parallel = 2\n"
+        f"core.cache:storage_path={configured}\n\n"
+    )
+    os.utime(conf, ns=(1_600_000_000_000_000_000,) * 2)
+    before = conf.read_bytes(), conf.stat().st_mtime_ns
+    conan.configure_cache(storage, remote_binaries=None)
+    assert (conf.read_bytes(), conf.stat().st_mtime_ns) == before
+
+
+@pytest.mark.req("SP-ASHIBA-037")
+@pytest.mark.req("SP-ASHIBA-009")
+@pytest.mark.req("SP-ASHIBA-043")
+@pytest.mark.parametrize("allow", [False, True])
+def test_remote_policy_updates_only_declared_names_with_different_values(
+    tmp_path, environment, monkeypatch, run_conan, allow
+):
+    """Only changed declared remotes are updated; repeated selection writes nothing."""
+    conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
+    for name in ("change", "same", "other", "disabled"):
+        directory = tmp_path / name
+        (directory / "recipes").mkdir(parents=True)
+        arguments = [conan.executable, "remote", "add"]
+        recipes_only = not allow if name == "same" else allow
+        if recipes_only:
+            arguments.append("--recipes-only")
+        run_conan(
+            [*arguments, name, str(directory)],
+            env=conan.environment,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    run_conan(
+        [conan.executable, "remote", "disable", "disabled"],
+        env=conan.environment,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    registrations = Path(environment["CONAN_HOME"]) / "remotes.json"
+    before = json.loads(registrations.read_text())
+    calls = []
+    real_run = subprocess.run
+
+    def run(command, **kwargs):
+        calls.append(command)
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    for attempt in range(2):
+        os.utime(registrations, ns=(1_600_000_000_000_000_000,) * 2)
+        unchanged = registrations.read_bytes(), registrations.stat().st_mtime_ns
+        calls.clear()
+        conan.configure_cache(
+            tmp_path / "packages", remote_binaries=allow, remotes=("change", "same")
+        )
+        updates = [c[-1] for c in calls if c[1:3] == ["remote", "update"]]
+        assert updates == (["change"] if attempt == 0 else [])
+        after = json.loads(registrations.read_text())
+        for old, new in zip(before["remotes"], after["remotes"], strict=True):
+            if old["name"] == "change":
+                assert new.get("recipes_only", False) is not allow
+                assert {k: v for k, v in new.items() if k != "recipes_only"} == {
+                    k: v for k, v in old.items() if k != "recipes_only"
+                }
+            else:
+                assert new == old
+        if attempt == 1:
+            assert (
+                registrations.read_bytes(),
+                registrations.stat().st_mtime_ns,
+            ) == unchanged
 
 
 @pytest.mark.req("SP-ASHIBA-037")
 @pytest.mark.req("SP-ASHIBA-019")
 @pytest.mark.req("SP-ASHIBA-009")
+@pytest.mark.req("SP-ASHIBA-043")
 @pytest.mark.parametrize(
     ("declared", "other", "disabled", "windows"),
     [
@@ -704,7 +968,7 @@ def test_default_conan_home_remote_changes_are_announced(tmp_path, environment, 
     ],
 )
 def test_exact_remote_selection_preserves_registration_and_binary_policy(
-    tmp_path, environment, monkeypatch, declared, other, disabled, windows
+    tmp_path, environment, monkeypatch, declared, other, disabled, windows, run_conan
 ):
     """Only enabled matches matter; overlapping declarations may select their union."""
     conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
@@ -712,7 +976,7 @@ def test_exact_remote_selection_preserves_registration_and_binary_policy(
     for i, name in enumerate(names):
         directory = tmp_path / f"index-{i}"
         (directory / "recipes").mkdir(parents=True)
-        subprocess.run(
+        run_conan(
             [conan.executable, "remote", "add", "--force", "--", name, str(directory)],
             env=conan.environment,
             capture_output=True,
@@ -722,7 +986,7 @@ def test_exact_remote_selection_preserves_registration_and_binary_policy(
         if disabled and name == other:
             # Disable the other name before registering its case-sensitive peer;
             # Conan's disable command also uses platform-normalized patterns.
-            subprocess.run(
+            run_conan(
                 [conan.executable, "remote", "disable", "--", name],
                 env=conan.environment,
                 capture_output=True,
@@ -759,7 +1023,7 @@ def test_exact_remote_selection_preserves_registration_and_binary_policy(
         for old, new in zip(before["remotes"], after["remotes"], strict=True):
             expected_policy = (
                 old.get("recipes_only", False)
-                if old.get("disabled", False)
+                if old.get("disabled", False) or old["name"] not in declared
                 else not allow
             )
             assert new.get("recipes_only", False) == expected_policy
@@ -829,7 +1093,7 @@ def test_recipe_source_folder_contains_the_exact_locked_export_sources(
 @pytest.mark.req("SP-ASHIBA-018")
 @pytest.mark.parametrize("empty", [False, True], ids=["absent", "empty"])
 def test_recipe_source_folder_is_optional_without_export_sources(
-    tmp_path, environment, empty
+    tmp_path, environment, empty, run_conan
 ):
     """Absent and empty export-source directories do not change a recipe's contents."""
     recipe = tmp_path / "recipe"
@@ -839,7 +1103,7 @@ def test_recipe_source_folder_is_optional_without_export_sources(
     )
     conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
     reference = conan.export_recipe(recipe, "sdk/1.2.3#" + "0" * 32)
-    result = subprocess.run(
+    result = run_conan(
         [conan.executable, "cache", "path", reference, "--folder", "export_source"],
         env=dict(conan.environment),
         capture_output=True,

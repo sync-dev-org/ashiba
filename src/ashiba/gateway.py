@@ -97,6 +97,13 @@ def _dependency_environment(environ: Mapping[str, str]) -> dict[str, str]:
     }
 
 
+def _storage_action(home: Path) -> str:
+    return (
+        f"check {home / 'global.conf'} and correct or remove core.cache:storage_path "
+        "if it is unusable, or select another Conan home"
+    )
+
+
 def _json_result(result, operation: str, action: str):
     try:
         return json.loads(result.stdout)
@@ -322,8 +329,9 @@ class Conan:
         remote_binaries: bool | None,
         remotes: tuple[str, ...] = (),
     ) -> None:
-        """Persist package storage for the importer and every Conan child process.
+        """Align storage and declared remote policy only when their values differ.
 
+        Conan resolves the effective storage shared by the importer and children.
         None leaves remote settings alone for offline and recipe-only stages.
         Otherwise declared names must be enabled and Conan's matching must select
         exactly those names before any recipe retrieval or remote policy changes.
@@ -332,20 +340,49 @@ class Conan:
         action = "make the selected Conan home and package storage writable"
         try:
             home = Path(self.environment["CONAN_HOME"])
+            storage = storage.resolve()
             storage.mkdir(parents=True, exist_ok=True)
-            conf = home / "global.conf"
-            lines = (
-                conf.read_text(encoding="utf-8").splitlines() if conf.exists() else []
+            storage_action = _storage_action(home)
+            result = _execute(
+                [
+                    self.executable,
+                    "config",
+                    "show",
+                    "core.cache:storage_path",
+                    "--format=json",
+                ],
+                self.environment,
+                "check Conan package storage",
+                storage_action,
             )
-            lines = [
-                line
-                for line in lines
-                if not re.match(r"\s*core\.cache:storage_path\s*=", line)
-            ]
-            conf.write_text(
-                "\n".join([*lines, f"core.cache:storage_path={storage}"]) + "\n",
-                encoding="utf-8",
+            configuration = _json_result(
+                result, "check Conan package storage", storage_action
             )
+            if not isinstance(configuration, dict) or not isinstance(
+                configuration.get("core.cache:storage_path", ""), (str, type(None))
+            ):
+                raise AshibaError(
+                    "check Conan package storage",
+                    "Conan returned no package storage",
+                    storage_action,
+                )
+            current = Path(configuration.get("core.cache:storage_path") or home / "p")
+            if current.resolve() != storage:
+                conf = home / "global.conf"
+                lines = (
+                    conf.read_text(encoding="utf-8").splitlines()
+                    if conf.exists()
+                    else []
+                )
+                lines = [
+                    line
+                    for line in lines
+                    if not re.match(r"\s*core\.cache:storage_path\s*=", line)
+                ]
+                conf.write_text(
+                    "\n".join([*lines, f"core.cache:storage_path={storage}"]) + "\n",
+                    encoding="utf-8",
+                )
         except (OSError, ValueError, KeyError):
             raise AshibaError(
                 "configure Conan cache", "cannot configure package storage", action
@@ -410,23 +447,27 @@ class Conan:
             )
             / ".conan2"
         )
-        if home.resolve() == default_home.resolve() and available:
+        updates = [
+            name
+            for name in remotes
+            if by_name[name].get("recipes_only", False) != (not remote_binaries)
+        ]
+        if home.resolve() == default_home.resolve() and updates:
             print(f"Updating remote binary settings in the default Conan home: {home}")
-        for remote in available:
-            if remote.get("enabled", True):
-                _execute(
-                    [
-                        self.executable,
-                        "remote",
-                        "update",
-                        f"--recipes-only={not remote_binaries}",
-                        "--",
-                        remote["name"],
-                    ],
-                    self.environment,
-                    operation,
-                    action,
-                )
+        for name in updates:
+            _execute(
+                [
+                    self.executable,
+                    "remote",
+                    "update",
+                    f"--recipes-only={not remote_binaries}",
+                    "--",
+                    name,
+                ],
+                self.environment,
+                operation,
+                action,
+            )
 
     def require_cached_tools(self, graph: tuple[str, ...]) -> None:
         """Reject missing CMake/Ninja binaries before dependency installation."""
@@ -726,6 +767,12 @@ def checked_conan(
     executable = shutil.which("conan", path=environment.get("PATH", os.defpath))
     if executable is None:
         raise AshibaError("check Conan version", "Conan CLI is unavailable", action)
+    if _WINDOWS:
+        # Wrappers such as Meson's meson.cmd start "python" from PATH. Put it first
+        # because a Microsoft Store alias named python.exe may already be there.
+        environment["PATH"] = os.pathsep.join(
+            filter(None, (os.path.dirname(sys.executable), environment.get("PATH")))
+        )
     if not environment.get("CONAN_HOME"):
         home = Path(
             environment.get("HOME") or environment.get("USERPROFILE") or Path.home()
@@ -743,11 +790,13 @@ def checked_conan(
                 "make CONAN_HOME or the preparation output directory writable",
             ) from None
         environment["CONAN_HOME"] = str(home)
+    # Conan opens the home's package storage even to print its version.
+    selected = Path(environment.get("CONAN_HOME") or home / ".conan2")
     result = _execute(
         [executable, "--version"],
         environment,
         "check Conan version",
-        action,
+        f"{_storage_action(selected)}; if the home configuration is valid, {action}",
     )
     if result.stdout.strip() != f"Conan version {version}":
         raise AshibaError(

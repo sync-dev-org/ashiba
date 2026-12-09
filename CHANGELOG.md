@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.6.0
+
+New features, bug fixes, and changes to how a Conan home is configured. No
+configuration migration is required.
+
+- Add `ashiba --version`, which prints `ashiba <version>` for the installed
+  package on standard output and exits with `0` without a configuration file or
+  the Conan CLI.
+- Make `build-profile` optional in both configuration files. When no argument,
+  environment variable, or file setting supplies it, hooks and `ashiba prepare`
+  use the final selected host profile for the build context too. Explicit build
+  profiles retain their existing priority when the host profile changes.
+- On Windows, let Conan and its child processes start the Python running ashiba
+  as `python`, even when the caller's `PATH` has no `python`. Source builds of
+  dependencies that use ConanCenter's Meson package no longer stop with
+  `'python' is not recognized`. The Conan CLI selection, the caller's environment,
+  and the environments returned for builds and runtime are unchanged.
+- Leave a Conan home's `global.conf` unchanged when Conan's effective package
+  storage already resolves to the selected directory. When storage differs,
+  persist the selected directory for the binary importer and later stages.
+- When `conan --version` fails, for example because `core.cache:storage_path`
+  names an unusable directory, identify the selected home's `global.conf` and
+  explain how to correct or remove the setting or select another home. The CLI
+  installation command follows for a valid configuration. As in 0.5.0,
+  preparation stops without changing `global.conf`; 0.5.0 suggested only
+  installing the CLI.
+- Update `recipes-only` only for declared, enabled remotes whose current policy
+  differs. Repeated preparation skips matching settings and their update
+  announcement; undeclared and disabled remotes retain their settings. This
+  supports sequential reuse of a shared home; concurrent cache use is outside
+  the supported scope.
+
 ## 0.5.0
 
 New features. There are no breaking changes or migrations.

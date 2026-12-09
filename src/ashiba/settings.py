@@ -138,6 +138,7 @@ def load_settings(
     if overrides is not None:
         _known_keys(overrides, set(_BUILD_CHOICES))
         values.update(overrides)
+    values.setdefault("build-profile", values.get("host-profile"))
 
     root = file.parent
     recipes = _recipes(values.get("recipes"), root)

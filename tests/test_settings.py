@@ -213,6 +213,37 @@ def test_reads_the_same_inputs_for_python_and_cpp_projects(tmp_path, python):
 
 
 @pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-042")
+@pytest.mark.parametrize("python", [True, False], ids=["pyproject", "standalone"])
+@pytest.mark.parametrize("source", ["file", "env", "arg"])
+def test_omitted_build_profile_uses_the_final_host_profile(tmp_path, python, source):
+    """An omitted build profile follows the host selected by file, env, or argument."""
+    config = write_project(tmp_path, python=python)
+    config.write_text(
+        config.read_text().replace('build-profile = "profiles/build"\n', "")
+    )
+    settings = load_settings(
+        tmp_path,
+        environ={"ASHIBA_HOST_PROFILE": "env-host"} if source != "file" else {},
+        overrides={"host-profile": "arg-host"} if source == "arg" else None,
+    )
+    expected = str(tmp_path / "profiles/host") if source == "file" else f"{source}-host"
+    assert settings.host_profile == expected
+    assert settings.build_profile == expected
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-042")
+@pytest.mark.parametrize("python", [True, False], ids=["pyproject", "standalone"])
+def test_host_environment_override_keeps_an_explicit_build_profile(tmp_path, python):
+    """Changing only the host leaves a build profile declared in the file intact."""
+    write_project(tmp_path, python=python)
+    settings = load_settings(tmp_path, environ={"ASHIBA_HOST_PROFILE": "env-host"})
+    assert settings.host_profile == "env-host"
+    assert settings.build_profile == str(tmp_path / "profiles/build")
+
+
+@pytest.mark.req("SP-ASHIBA-014")
 @pytest.mark.parametrize("purpose", ["wheel", "cpp", "test"])
 def test_purpose_overrides_only_the_selected_inputs(tmp_path, purpose):
     """Wheel builds, C++ builds, and C++ tests can select different Conan inputs."""
@@ -437,7 +468,8 @@ def test_recipe_declaration_requires_distinct_nonempty_names(tmp_path, names):
         ('consumer = "conanfile.py"\n', "", "consumer"),
         ('lockfile = "conan.lock"\n', "", "lockfile"),
         ('host-profile = "profiles/host"\n', "", "host-profile"),
-        ('build-profile = "profiles/build"\n', "", "build-profile"),
+        ('build-profile = "profiles/build"', 'build-profile = ""', "build-profile"),
+        ('build-profile = "profiles/build"', "build-profile = false", "build-profile"),
         ('output = "out"\n', "", "output"),
         ('consumer = "conanfile.py"', 'consumer = "missing.py"', "consumer"),
         ('lockfile = "conan.lock"', 'lockfile = "missing.lock"', "lockfile"),
@@ -807,6 +839,39 @@ def test_sdist_settings_do_not_require_conan_inputs_without_inclusion(
         contents += "[tool.ashiba.recipes]\ninclude-sdist = false\n"
     (tmp_path / "pyproject.toml").write_text(contents)
     assert load_sdist_settings(tmp_path) is None
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-042")
+@pytest.mark.parametrize("python", [True, False], ids=["pyproject", "standalone"])
+@pytest.mark.parametrize(
+    ("system", "machine", "selected"),
+    [("linux", "x86_64", "linux-x86_64"), ("win32", "AMD64", "windows-x86_64")],
+)
+@pytest.mark.parametrize("level", range(1, 4), ids=["platform", "purpose", "both"])
+def test_omitted_build_profile_follows_platform_and_purpose_host_selection(
+    tmp_path, monkeypatch, python, system, machine, selected, level
+):
+    """Defaulting waits until platform and purpose tables select the host profile."""
+    monkeypatch.setattr(sys, "platform", system)
+    monkeypatch.setattr(platform, "machine", lambda: machine)
+    prefix = "tool.ashiba." if python else ""
+    scopes = [
+        f"{prefix}platforms.{selected}",
+        f"{prefix}purposes.test",
+        f"{prefix}purposes.test.platforms.{selected}",
+    ]
+    extra = "".join(
+        f'[{scope}]\nhost-profile = "host{index}"\n'
+        for index, scope in enumerate(scopes[:level], start=1)
+    )
+    config = write_project(tmp_path, python=python, extra=extra)
+    config.write_text(
+        config.read_text().replace('build-profile = "profiles/build"\n', "")
+    )
+    settings = load_settings(tmp_path, purpose="test", environ={})
+    assert settings.host_profile == f"host{level}"
+    assert settings.build_profile == f"host{level}"
 
 
 @pytest.mark.req("SP-ASHIBA-014")
