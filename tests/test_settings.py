@@ -1,12 +1,14 @@
 """Read consumer inputs through the settings module's public interface."""
 
 import json
+import platform
 import subprocess
+import sys
 
 import pytest
 
 from ashiba.errors import SettingsError
-from ashiba.settings import load_settings
+from ashiba.settings import load_sdist_settings, load_settings
 
 
 def write_project(root, *, python=True, extra="", requires='"conan==2.15.1"'):
@@ -800,10 +802,344 @@ def test_sdist_settings_do_not_require_conan_inputs_without_inclusion(
     tmp_path, declaration
 ):
     """Unchanged sdists need no consumer, lock, or profiles."""
-    from ashiba.settings import load_sdist_settings
-
     contents = '[project]\nname = "tiny"\nversion = "1.0"\n'
     if declaration:
         contents += "[tool.ashiba.recipes]\ninclude-sdist = false\n"
     (tmp_path / "pyproject.toml").write_text(contents)
+    assert load_sdist_settings(tmp_path) is None
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-019")
+@pytest.mark.parametrize("python", [True, False], ids=["pyproject", "standalone"])
+@pytest.mark.parametrize(
+    ("system", "machine", "selected"),
+    [("linux", "x86_64", "linux-x86_64"), ("win32", "AMD64", "windows-x86_64")],
+)
+@pytest.mark.parametrize("level", range(1, 4), ids=["platform", "purpose", "both"])
+def test_platform_and_purpose_settings_replace_values_in_precedence_order(
+    tmp_path, monkeypatch, python, system, machine, selected, level
+):
+    """The four file layers replace whole settings tables, including optional keys."""
+    monkeypatch.setattr(sys, "platform", system)
+    monkeypatch.setattr(platform, "machine", lambda: machine)
+    prefix = "tool.ashiba." if python else ""
+    scopes = [
+        "",
+        f"{prefix}platforms.{selected}",
+        f"{prefix}purposes.test",
+        f"{prefix}purposes.test.platforms.{selected}",
+    ]
+    rows = []
+    for index, scope in enumerate(scopes[: level + 1]):
+        if scope:
+            rows.append(f"[{scope}]")
+        rows.extend(
+            [
+                f'options = {{"layer{index}" = {index}}}',
+                f'conf = {{"layer{index}" = {index}}}',
+                f'recipes = {{location = "https://example.invalid/{index}.tgz", '
+                f'sha256 = "{"a" * 64}", names = ["sdk{index}"]'
+                + (", include-sdist = true" if index == 0 else "")
+                + "}",
+                f'binaries = {{repository = "example/deps{index}", '
+                f'catalog-tag = "v{index}", '
+                f'tool-commit = "commit{index}", catalog-sha256 = "{"b" * 64}"}}',
+                f'remotes = ["remote{index}"]',
+            ]
+        )
+        if index:
+            rows.extend(
+                [f'host-profile = "host{index}"', f'build-profile = "build{index}"']
+            )
+    write_project(tmp_path, python=python, extra="\n".join(rows) + "\n")
+    settings = load_settings(tmp_path, purpose="test", environ={})
+    assert settings.host_profile == f"host{level}"
+    assert settings.build_profile == f"build{level}"
+    assert dict(settings.options) == {f"layer{level}": str(level)}
+    assert dict(settings.conf) == {f"layer{level}": str(level)}
+    assert settings.recipes.names == (f"sdk{level}",)
+    assert settings.recipes.include_sdist is False
+    assert settings.binaries.repository == f"example/deps{level}"
+    assert settings.remotes == (f"remote{level}",)
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.parametrize("python", [True, False], ids=["pyproject", "standalone"])
+def test_arguments_and_environment_override_selected_platform_values(
+    tmp_path, monkeypatch, python
+):
+    """File selection happens before the existing environment and argument overrides."""
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+    prefix = "tool.ashiba." if python else ""
+    write_project(
+        tmp_path,
+        python=python,
+        extra=(
+            f"[{prefix}purposes.wheel.platforms.linux-x86_64]\n"
+            'host-profile = "platform-host"\nbuild-profile = "platform-build"\n'
+            'output = "platform-out"\n'
+        ),
+    )
+    for source in ("platform", "env", "arg"):
+        settings = load_settings(
+            tmp_path,
+            environ={}
+            if source == "platform"
+            else {
+                "ASHIBA_HOST_PROFILE": "env-host",
+                "ASHIBA_BUILD_PROFILE": "env-build",
+                "ASHIBA_OUTPUT": "env-out",
+            },
+            overrides={
+                "host-profile": "arg-host",
+                "build-profile": "arg-build",
+                "output": "arg-out",
+            }
+            if source == "arg"
+            else None,
+        )
+        assert settings.host_profile == f"{source}-host"
+        assert settings.build_profile == f"{source}-build"
+        assert settings.output == tmp_path / f"{source}-out"
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.parametrize("python", [True, False], ids=["pyproject", "standalone"])
+@pytest.mark.parametrize("purpose", [False, True], ids=["base", "purpose"])
+@pytest.mark.parametrize(
+    "base_profile", [False, True], ids=["without-profile", "with-profile"]
+)
+def test_missing_platform_row_reports_the_scope_and_row_to_add(
+    tmp_path, monkeypatch, python, purpose, base_profile
+):
+    """Declaring platforms requires the current row even when a base profile exists."""
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(platform, "machine", lambda: "AMD64")
+    scope = (
+        ("tool.ashiba." if python else "")
+        + ("purposes.wheel." if purpose else "")
+        + "platforms"
+    )
+    config = write_project(tmp_path, python=python, extra=f"[{scope}.linux-x86_64]\n")
+    if not base_profile:
+        config.write_text(
+            config.read_text().replace('host-profile = "profiles/host"\n', "")
+        )
+    with pytest.raises(SettingsError) as caught:
+        load_settings(tmp_path, environ={})
+    assert "windows-x86_64" in caught.value.reason
+    assert scope in caught.value.reason
+    assert f"[{scope}.windows-x86_64]" in caught.value.next_action
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.parametrize("python", [True, False], ids=["pyproject", "standalone"])
+@pytest.mark.parametrize("purpose", [False, True], ids=["base", "purpose"])
+def test_empty_platform_row_inherits_and_unselected_purpose_is_ignored(
+    tmp_path, monkeypatch, python, purpose
+):
+    """An empty current row inherits its scope; other purposes need no current row."""
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(platform, "machine", lambda: "AMD64")
+    prefix = "tool.ashiba." if python else ""
+    scope = prefix + ("purposes.wheel." if purpose else "")
+    write_project(
+        tmp_path,
+        python=python,
+        extra=(
+            "options = {shared = true}\n"
+            f"[{scope}platforms.linux-x86_64]\n"
+            f"[{prefix}purposes.test.platforms.windows-x86_64]\n"
+            'host-profile = "./missing-windows-profile"\n'
+        ),
+    )
+    settings = load_settings(tmp_path, environ={})
+    assert settings.host_profile == str(tmp_path / "profiles/host")
+    assert dict(settings.options) == {"shared": "True"}
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-019")
+@pytest.mark.parametrize(
+    ("system", "machine"),
+    [("darwin", "x86_64"), ("linux", "aarch64"), ("win32", "ARM64")],
+)
+def test_platform_tables_reject_unsupported_hosts_but_legacy_settings_still_load(
+    tmp_path, monkeypatch, system, machine
+):
+    """Only declared platform selection requires a supported OS and architecture."""
+    monkeypatch.setattr(sys, "platform", system)
+    monkeypatch.setattr(platform, "machine", lambda: machine)
+    config = write_project(tmp_path)
+    assert load_settings(tmp_path, environ={}).host_profile == str(
+        tmp_path / "profiles/host"
+    )
+    config.write_text(config.read_text() + "[tool.ashiba.platforms.linux-x86_64]\n")
+    for loader in (load_settings, load_sdist_settings):
+        with pytest.raises(SettingsError) as caught:
+            loader(tmp_path)
+        assert system in caught.value.reason
+        assert machine in caught.value.reason
+        assert "unsupported" in caught.value.reason
+        assert "linux-x86_64" in caught.value.next_action
+        assert "windows-x86_64" in caught.value.next_action
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.parametrize("purpose", [False, True], ids=["base", "purpose"])
+@pytest.mark.parametrize(
+    ("extra", "key"),
+    [
+        ("platforms = []\n", "platforms"),
+        ("[SCOPEplatforms.linux]\n", "linux"),
+        ("[SCOPEplatforms]\nlinux-x86_64 = []\n", "linux-x86_64"),
+        ('[SCOPEplatforms.linux-x86_64]\nconan-version = "2.34.0"\n', "conan-version"),
+        ("[SCOPEplatforms.linux-x86_64.platforms.linux-x86_64]\n", "platforms"),
+        ("[SCOPEplatforms.linux-x86_64.purposes.wheel]\n", "purposes"),
+        (
+            '[SCOPEplatforms.windows-x86_64]\nconan-version = "2.34.0"\n'
+            "[SCOPEplatforms.linux-x86_64]\n",
+            "conan-version",
+        ),
+    ],
+)
+def test_invalid_platform_tables_identify_the_invalid_name_or_shape(
+    tmp_path, monkeypatch, purpose, extra, key
+):
+    """Platform rows accept documented names and settings without further nesting."""
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+    scope = "tool.ashiba." + ("purposes.wheel." if purpose else "")
+    extra = extra.replace("SCOPE", scope)
+    if purpose and extra.startswith("platforms ="):
+        extra = "[tool.ashiba.purposes.wheel]\n" + extra
+    write_project(tmp_path, extra=extra)
+    with pytest.raises(SettingsError) as caught:
+        load_settings(tmp_path, environ={})
+    assert key in caught.value.reason
+    assert caught.value.next_action
+    if "= []" in extra:
+        assert "must be a table" in caught.value.reason
+    if ".linux-x86_64.platforms" in extra or ".linux-x86_64.purposes" in extra:
+        assert f"{scope}platforms.linux-x86_64" in caught.value.reason
+    if key != "platforms":
+        assert caught.value.reason != "unknown setting platforms"
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.parametrize(
+    ("key", "base", "selected", "missing"),
+    [
+        (
+            "recipes",
+            '{location = "https://example.invalid/r", sha256 = "'
+            + "a" * 64
+            + '", names = ["sdk"]}',
+            '{location = "https://example.invalid/other"}',
+            "sha256",
+        ),
+        (
+            "binaries",
+            '{repository = "example/deps", catalog-tag = "v1", '
+            'tool-commit = "abc", catalog-sha256 = "' + "a" * 64 + '"}',
+            '{repository = "example/other"}',
+            "catalog-tag",
+        ),
+    ],
+)
+def test_platform_archive_tables_do_not_inherit_missing_entries(
+    tmp_path, monkeypatch, key, base, selected, missing
+):
+    """A partial archive declaration replaces the base and reports its missing key."""
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+    write_project(
+        tmp_path,
+        extra=(
+            f"{key} = {base}\n[tool.ashiba.platforms.linux-x86_64]\n"
+            f"{key} = {selected}\n"
+        ),
+    )
+    with pytest.raises(SettingsError) as caught:
+        load_settings(tmp_path, environ={})
+    assert missing in caught.value.reason
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-034")
+@pytest.mark.parametrize("sdist", [False, True], ids=["checkout", "sdist"])
+@pytest.mark.parametrize("suffix", ["json", "toml"])
+def test_selected_platform_paths_use_checkout_sdist_and_external_declaration_roots(
+    tmp_path, monkeypatch, sdist, suffix
+):
+    """Only chosen paths must exist, using config and external declaration roots."""
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(platform, "machine", lambda: "AMD64")
+    project = tmp_path / "python"
+    source = (project if sdist else tmp_path) / "cpp"
+    source.mkdir(parents=True)
+    for name in ("conanfile.py", "conan.lock", "host", "build", "recipes.tgz"):
+        (source / name).write_text("fixture input")
+    declaration = {
+        "location": "recipes.tgz",
+        "sha256": "a" * 64,
+        "names": ["sdk"],
+        "include-sdist": True,
+    }
+    (source / f"recipes.{suffix}").write_text(
+        json.dumps(declaration)
+        if suffix == "json"
+        else "\n".join(
+            f"{key} = {json.dumps(value)}" for key, value in declaration.items()
+        )
+    )
+    (source / "binaries.json").write_text(
+        json.dumps(
+            {
+                "repository": "example/deps",
+                "catalog-tag": "v1",
+                "tool-commit": "abc",
+                "catalog-sha256": "b" * 64,
+            }
+        )
+    )
+    write_project(
+        project,
+        extra=(
+            "[tool.ashiba.platforms.linux-x86_64]\n"
+            'consumer = "missing.py"\nhost-profile = "./missing-profile"\n'
+            'recipes = "missing.json"\n'
+            "[tool.ashiba.platforms.windows-x86_64]\n"
+            "[tool.ashiba.purposes.wheel.platforms.windows-x86_64]\n"
+            'consumer = "../cpp/conanfile.py"\nlockfile = "../cpp/conan.lock"\n'
+            'host-profile = "../cpp/host"\nbuild-profile = "../cpp/build"\n'
+            f'recipes = "../cpp/recipes.{suffix}"\nbinaries = "../cpp/binaries.json"\n'
+            'output = "out/windows"\n'
+        ),
+    )
+    for loader in (load_settings, load_sdist_settings):
+        settings = loader(project)
+        assert settings.consumer == source / "conanfile.py"
+        assert settings.lockfile == source / "conan.lock"
+        assert settings.host_profile == str(source / "host")
+        assert settings.build_profile == str(source / "build")
+        assert settings.recipes.location == source / "recipes.tgz"
+        assert settings.binaries.repository == "example/deps"
+        assert settings.output == project / "out/windows"
+    assert not (project / "out").exists()
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+def test_sdist_uses_selected_platform_before_deciding_recipe_inclusion(
+    tmp_path, monkeypatch
+):
+    """A platform can disable sdist inclusion without requiring preparation inputs."""
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(platform, "machine", lambda: "AMD64")
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.ashiba.recipes]\ninclude-sdist = true\n"
+        "[tool.ashiba.platforms.windows-x86_64.recipes]\ninclude-sdist = false\n"
+    )
     assert load_sdist_settings(tmp_path) is None

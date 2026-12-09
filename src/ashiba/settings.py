@@ -2,7 +2,9 @@
 
 import json
 import os
+import platform
 import re
+import sys
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -20,6 +22,7 @@ __all__ = [
 ]
 
 _RECIPE_DIRECTORY = "ashiba-recipes"
+_PLATFORMS = ("linux-x86_64", "windows-x86_64")
 
 _CHOICES = {
     "mode": ("development", "offline", "release"),
@@ -186,12 +189,60 @@ def _project_values(file: Path, document: dict, purpose: str) -> dict:
         values = _table(tool.get("ashiba"), "tool.ashiba")
     else:
         values = document
-    _known_keys(values, _KEYS | {"purposes"})
+    _known_keys(values, _KEYS | {"purposes", "platforms"})
     purposes = _table(values.get("purposes", {}), "purposes")
     _known_keys(purposes, set(_CHOICES["purpose"]))
     selected = _table(purposes.get(purpose, {}), f"purposes.{purpose}")
-    _known_keys(selected, _KEYS - {"conan-version"})
-    return {k: v for k, v in values.items() if k != "purposes"} | selected
+    _known_keys(selected, (_KEYS - {"conan-version"}) | {"platforms"})
+    current = (
+        _current_platform()
+        if "platforms" in values or "platforms" in selected
+        else None
+    )
+    prefix = "tool.ashiba." if is_python else ""
+    base = {k: v for k, v in values.items() if k != "purposes"}
+    return _platform_values(base, prefix, current) | _platform_values(
+        selected, f"{prefix}purposes.{purpose}.", current
+    )
+
+
+def _current_platform() -> str:
+    machine = platform.machine()
+    if sys.platform in ("linux", "win32") and machine.lower() in ("x86_64", "amd64"):
+        system = "linux" if sys.platform == "linux" else "windows"
+        return f"{system}-x86_64"
+    _fail(
+        f"unsupported platform for platform settings: {sys.platform}/{machine}",
+        f"use a supported platform: {', '.join(_PLATFORMS)}",
+    )
+
+
+def _platform_values(values: dict, prefix: str, current: str | None) -> dict:
+    result = {k: v for k, v in values.items() if k != "platforms"}
+    if "platforms" not in values:
+        return result
+    scope = f"{prefix}platforms"
+    rows = _table(values["platforms"], scope)
+    for name, row in rows.items():
+        if name not in _PLATFORMS:
+            _fail(
+                f"unknown platform {name} in {scope}",
+                f"use platform table names: {', '.join(_PLATFORMS)}",
+            )
+        _table(row, f"{scope}.{name}")
+        for nested in ("platforms", "purposes"):
+            if nested in row:
+                _fail(
+                    f"{scope}.{name} cannot contain {nested}",
+                    "place platform rows only in the base or purpose table",
+                )
+        _known_keys(row, _KEYS - {"conan-version"})
+    if current not in rows:
+        _fail(
+            f"{scope} has no row for the current platform {current}",
+            f"add [{scope}.{current}]; leave it empty to inherit this scope's values",
+        )
+    return result | rows[current]
 
 
 def _fail(reason: str, action: str = "correct the named setting in the input file"):

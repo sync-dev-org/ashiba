@@ -32,6 +32,168 @@ def conan(tmp_path):
     )
 
 
+@pytest.fixture
+def generated_environments(tmp_path, conan):
+    """Generate both environments directly with Conan, without ashiba preparation."""
+    consumer = tmp_path / "separate graph"
+    consumer.mkdir()
+    (consumer / "conanfile.py").write_text(
+        "from conan import ConanFile\nclass Consumer(ConanFile):\n"
+        "    settings = 'os', 'arch', 'build_type'\n"
+        "    generators = 'VirtualBuildEnv', 'VirtualRunEnv'\n"
+    )
+    profile = consumer / "profile"
+    profile.write_text(
+        "[settings]\nos=Linux\narch=x86_64\nbuild_type=Release\n"
+        "[buildenv]\nASHIBA_FIXTURE_BUILD=from-conan-build\n"
+        "[runenv]\nASHIBA_FIXTURE_RUN=from-conan-run\n"
+    )
+    generators = consumer / "generated environments"
+    subprocess.run(
+        [
+            conan.executable,
+            "install",
+            str(consumer),
+            "--profile:host",
+            str(profile),
+            "--profile:build",
+            str(profile),
+            "--output-folder",
+            str(generators),
+            "--no-remote",
+        ],
+        env=dict(conan.environment),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return generators
+
+
+@pytest.mark.req("SP-ASHIBA-039")
+@pytest.mark.parametrize("kind", ["build", "run"])
+@pytest.mark.parametrize("base", ["current", "empty", "mapping"])
+def test_generated_conan_environment_is_available_without_preparation(
+    generated_environments, monkeypatch, kind, base
+):
+    """A separate graph supplies either environment and respects an empty base."""
+    monkeypatch.setenv("ASHIBA_FIXTURE_BASE", "inherited")
+    environment = (
+        None
+        if base == "current"
+        else {}
+        if base == "empty"
+        else {"ASHIBA_FIXTURE_BASE": "explicit"}
+    )
+    before = dict(os.environ)
+    # Also exercise relative directory paths, including spaces.
+    monkeypatch.chdir(generated_environments.parent)
+    options = {} if kind == "build" else {"kind": kind}
+    result = preparation.conan_environment(
+        generated_environments.name, environ=environment, **options
+    )
+    assert result[f"ASHIBA_FIXTURE_{kind.upper()}"] == f"from-conan-{kind}"
+    other = "RUN" if kind == "build" else "BUILD"
+    assert f"ASHIBA_FIXTURE_{other}" not in result
+    assert (
+        result.get("ASHIBA_FIXTURE_BASE")
+        == {"current": "inherited", "empty": None, "mapping": "explicit"}[base]
+    )
+    assert (
+        sorted(
+            key
+            for key in os.environ.keys() | before.keys()
+            if os.environ.get(key) != before.get(key)
+        )
+        == []
+    )
+    if environment is not None:
+        assert environment == (
+            {} if base == "empty" else {"ASHIBA_FIXTURE_BASE": "explicit"}
+        )
+
+
+@pytest.mark.req("SP-ASHIBA-039")
+@pytest.mark.req("SP-ASHIBA-010")
+@pytest.mark.req("SP-ASHIBA-011")
+@pytest.mark.parametrize("kind", ["build", "run"])
+def test_generated_conan_environment_excludes_credentials_and_consumer_git(
+    generated_environments, kind
+):
+    """Neither base inputs nor activated scripts can return tokens or Git paths."""
+    excluded = {
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CEILING_DIRECTORIES",
+    }
+    script = generated_environments / f"conan{kind}.sh"
+    with script.open("a") as target:
+        target.write("\n")
+        for key in excluded:
+            target.write(f"export {key}=fixture-script-value\n")
+    result = preparation.conan_environment(
+        generated_environments,
+        kind=kind,
+        environ={key: "fixture-base-value" for key in excluded},
+    )
+    assert excluded.isdisjoint(result)
+    assert result[f"ASHIBA_FIXTURE_{kind.upper()}"] == f"from-conan-{kind}"
+
+
+@pytest.mark.req("SP-ASHIBA-039")
+@pytest.mark.parametrize("kind", ["build", "run"])
+def test_failed_generated_environment_activation_preserves_the_caller(
+    generated_environments, kind
+):
+    """Activation failure leaves the parent unchanged and hides script output."""
+    script = generated_environments / f"conan{kind}.sh"
+    with script.open("a") as target:
+        target.write(
+            "\nexport ASHIBA_FIXTURE_PARTIAL=changed\n"
+            "echo fixture-private-activation-output >&2\nexit 7\n"
+        )
+    before = dict(os.environ)
+    with pytest.raises(AshibaError) as caught:
+        preparation.conan_environment(generated_environments, kind=kind)
+    assert caught.value.operation == f"read {kind} environment"
+    assert f"conan{kind}" in caught.value.next_action
+    assert "fixture-private-activation-output" not in str(caught.value)
+    assert (
+        sorted(
+            key
+            for key in os.environ.keys() | before.keys()
+            if os.environ.get(key) != before.get(key)
+        )
+        == []
+    )
+
+
+@pytest.mark.req("SP-ASHIBA-039")
+@pytest.mark.parametrize("kind", ["build", "run", "other"])
+def test_unavailable_generated_environment_reports_the_operation_and_next_action(
+    tmp_path, kind
+):
+    """An absent script or unsupported kind stops with instructions to recover."""
+    with pytest.raises(AshibaError) as caught:
+        preparation.conan_environment(tmp_path, kind=kind, environ={})
+    assert "environment" in caught.value.operation
+    assert caught.value.reason
+    assert caught.value.next_action
+    if kind == "other":
+        assert "build" in caught.value.next_action
+        assert "run" in caught.value.next_action
+    else:
+        assert f"conan{kind}" in caught.value.next_action
+
+
 def recipe_source(name, *, extra=""):
     return (
         "from conan import ConanFile\n"
@@ -571,6 +733,23 @@ def observe_processes(monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", run)
     return calls
+
+
+@pytest.mark.req("SP-ASHIBA-038")
+@pytest.mark.parametrize("stage", ["recipes", "fetch", "toolchain"])
+def test_preparation_without_install_returns_no_graph_or_built_packages(
+    native_project, stage
+):
+    """Stages that skip installation return no install record and an empty list."""
+    settings, env = native_project
+    result = preparation.prepare(
+        replace(settings, stage="all" if stage == "toolchain" else stage),
+        environ=env,
+        toolchain=settings.output / "supplied.cmake" if stage == "toolchain" else None,
+    )
+    assert result.install_graph is None
+    assert result.built_packages == ()
+    assert not (settings.output / "install-graph.json").exists()
 
 
 @pytest.mark.req("SP-ASHIBA-009")
@@ -1203,7 +1382,58 @@ def test_binary_restore_and_install_share_inputs_and_reuse_archived_packages(
     assert token not in (settings.output / "restore.json").read_text()
 
 
+@pytest.mark.req("SP-ASHIBA-038")
+@pytest.mark.parametrize("missing_dependency", [False, True])
+def test_preparation_returns_graph_and_only_packages_missing_from_restoration(
+    binary_job, conan, tmp_path, missing_dependency
+):
+    """Restored binaries are omitted while an unrestored dependency is reported."""
+    settings, env, state, _ = binary_job
+    if missing_dependency:
+        reference = export_fixture(tmp_path, conan, name="unrestored")
+        consumer = settings.consumer
+        consumer.write_text(
+            consumer.read_text()
+            + "    def requirements(self):\n"
+            + "        self.requires('unrestored/1.2.3')\n"
+        )
+        subprocess.run(
+            [
+                conan.executable,
+                "lock",
+                "create",
+                str(consumer),
+                "-pr:h",
+                settings.host_profile,
+                "-pr:b",
+                settings.build_profile,
+                "--no-remote",
+                "--lockfile-out",
+                str(settings.lockfile),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    state["calls"].clear()
+    result = preparation.prepare(settings, environ=env)
+    assert result.install_graph == settings.output / "install-graph.json"
+    nodes = json.loads(result.install_graph.read_text())["graph"]["nodes"].values()
+    if missing_dependency:
+        (built,) = [node for node in nodes if node["name"] == "unrestored"]
+        assert built["binary"] == "Build"
+        assert result.built_packages == (reference + ":" + built["package_id"],)
+    else:
+        assert result.built_packages == ()
+    assert result.restore_report.is_file()
+    assert state["installed_dependencies"] == ["Cache"]
+    assert sum(c[1:2] == ["install"] for c in state["calls"]) == 1
+
+
 @pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.req("SP-ASHIBA-010")
+@pytest.mark.req("SP-ASHIBA-040")
 @pytest.mark.parametrize("failure", ["download", "restore", "invalid-json"])
 def test_binary_failures_stop_install_and_erase_credentials(
     binary_job, failure, capsys
@@ -1222,6 +1452,12 @@ def test_binary_failures_stop_install_and_erase_credentials(
     assert not any(c[1:2] == ["install"] for c in state["calls"])
     assert not any(p.exists() for p in state["credentials"])
     assert not (settings.output / "restore.json").exists()
+    assert not (settings.output / "logs").exists()
+    assert all(
+        token.encode() not in path.read_bytes()
+        for path in settings.output.rglob("*")
+        if path.is_file()
+    )
     captured = capsys.readouterr()
     assert token not in captured.out + captured.err
 

@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import platform
 import shlex
 import shutil
 import subprocess
@@ -15,7 +16,7 @@ from pathlib import Path
 import pytest
 from scikit_build_core import build as delegate
 
-from ashiba import build
+from ashiba import build, cli
 from ashiba.errors import AshibaError
 from ashiba.gateway import checked_conan
 
@@ -496,15 +497,283 @@ def prepare_for_other_backend():
 
 
 @pytest.mark.req("SP-ASHIBA-016")
-def test_metadata_hooks_are_optional_and_not_exposed():
-    """Frontends obtain metadata from the wheel rather than a separate approximation."""
-    for target in (build, build.Backend()):
-        assert not hasattr(target, "prepare_metadata_for_build_wheel")
-        assert not hasattr(target, "prepare_metadata_for_build_editable")
+@pytest.mark.req("SP-ASHIBA-015")
+@pytest.mark.parametrize("kind", ["wheel", "editable"])
+@pytest.mark.parametrize("binding", ["module", "backend"])
+def test_metadata_does_not_prepare_or_start_native_tools(
+    project, tmp_path, monkeypatch, kind, binding
+):
+    """Metadata needs no preparation inputs, callbacks, or native tools."""
+
+    def unused(*args):
+        pytest.fail("metadata must not consult preparation callbacks")
+
+    target = (
+        build
+        if binding == "module"
+        else build.Backend(settings=unused, configure=unused)
+    )
+    hook = "prepare_metadata_for_build_" + kind
+    assert hook in build.__all__
+    monkeypatch.setenv("SKBUILD_WHEEL_CMAKE", "true")
+    monkeypatch.setenv("SKBUILD_SDIST_CMAKE", "true")
+    config = {"skbuild.wheel.cmake": ["true"], "cmake.version": ">=999"}
+    calls = observe_processes(monkeypatch)
+    previous = dict(os.environ)
+    directory = tmp_path / "metadata"
+    name = getattr(target, hook)(directory, config)
+    assert (directory / name / "METADATA").read_text().startswith("Metadata-Version:")
+    assert b"Root-Is-Purelib: false" in (directory / name / "WHEEL").read_bytes()
+    assert calls == []
+    assert config == {"skbuild.wheel.cmake": ["true"], "cmake.version": ">=999"}
+    assert_environment_restored(previous)
+
+
+@pytest.mark.req("SP-ASHIBA-016")
+@pytest.mark.parametrize("kind", ["wheel", "editable"])
+@pytest.mark.parametrize(
+    ("case", "toml", "config", "environment", "purelib"),
+    [
+        ("native", "", {}, {}, False),
+        ("python-only", "wheel.cmake = false\n", {}, {}, True),
+        (
+            "explicit-platlib",
+            "wheel.cmake = false\nwheel.platlib = true\n",
+            {},
+            {},
+            False,
+        ),
+        ("explicit-purelib", "wheel.platlib = false\n", {}, {}, True),
+        (
+            "tags",
+            "",
+            {"wheel.py-api": "py3", "wheel.build-tag": "7custom"},
+            {},
+            False,
+        ),
+        ("dynamic-version", "", {}, {}, False),
+        ("alias", "", {"skbuild.wheel.cmake": "false"}, {}, True),
+        (
+            "environment-cmake",
+            "",
+            {"wheel.cmake": "true"},
+            {"SKBUILD_WHEEL_CMAKE": "false"},
+            True,
+        ),
+        (
+            "environment-platlib",
+            "",
+            {"wheel.platlib": "true"},
+            {"SKBUILD_WHEEL_PLATLIB": "false"},
+            True,
+        ),
+        (
+            "override",
+            "\n[[tool.scikit-build.overrides]]\n"
+            'if.env.ASHIBA_FIXTURE_PURE = "yes"\nwheel.cmake = false\n',
+            {},
+            {"ASHIBA_FIXTURE_PURE": "yes"},
+            True,
+        ),
+        (
+            "build-state-override",
+            "\n[[tool.scikit-build.overrides]]\n"
+            'if.state = "^(wheel|editable)$"\nwheel.cmake = false\n',
+            {},
+            {},
+            True,
+        ),
+        (
+            "override-wheel-cmake",
+            "\n[[tool.scikit-build.overrides]]\n"
+            'if.env.SKBUILD_WHEEL_CMAKE = true\nwheel.build-tag = "5native"\n',
+            {},
+            {"SKBUILD_WHEEL_CMAKE": "true"},
+            False,
+        ),
+        (
+            "override-sdist-cmake",
+            "\n[[tool.scikit-build.overrides]]\n"
+            'if.env.SKBUILD_SDIST_CMAKE = true\nwheel.build-tag = "5native"\n',
+            {},
+            {"SKBUILD_SDIST_CMAKE": "true"},
+            False,
+        ),
+        (
+            "override-platlib",
+            "\n[[tool.scikit-build.overrides]]\n"
+            'if.env.SKBUILD_WHEEL_PLATLIB = "^on$"\n'
+            'wheel.build-tag = "5native"\n',
+            {},
+            {"SKBUILD_WHEEL_PLATLIB": "on"},
+            False,
+        ),
+    ],
+    ids=[
+        "native",
+        "python-only",
+        "explicit-platlib",
+        "explicit-purelib",
+        "tags",
+        "dynamic-version",
+        "alias",
+        "environment-cmake",
+        "environment-platlib",
+        "override",
+        "build-state-override",
+        "override-wheel-cmake",
+        "override-sdist-cmake",
+        "override-platlib",
+    ],
+)
+def test_prepared_metadata_matches_built_wheel(
+    native_project,
+    tmp_path,
+    monkeypatch,
+    kind,
+    case,
+    toml,
+    config,
+    environment,
+    purelib,
+):
+    """Prepared METADATA and WHEEL match the real build and its frontend handoff."""
+    pyproject = native_project / "pyproject.toml"
+    text = pyproject.read_text().replace("[tool.ashiba]", toml + "\n[tool.ashiba]")
+    if case == "dynamic-version":
+        text = text.replace('version = "1.0"', 'dynamic = ["version"]')
+        text += (
+            "\n[[tool.dynamic-metadata]]\n"
+            'provider = "scikit_build_core.metadata.regex"\n'
+            'field = "version"\ninput = "version.py"\n'
+        )
+        (native_project / "version.py").write_text('__version__ = "2.3.4"\n')
+    pyproject.write_text(text)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    previous = dict(os.environ)
+    directory = tmp_path / "metadata"
+    hook = getattr(build, "prepare_metadata_for_build_" + kind)
+    name = hook(metadata_directory=str(directory), config_settings=config)
+    dist_info = directory / name
+    wheel_name = getattr(build, "build_" + kind)(
+        str(tmp_path / "dist"),
+        config_settings=config,
+        metadata_directory=str(dist_info),
+    )
+    with zipfile.ZipFile(tmp_path / "dist" / wheel_name) as wheel:
+        for filename in ("METADATA", "WHEEL"):
+            assert (dist_info / filename).read_bytes() == wheel.read(
+                name + "/" + filename
+            )
+    assert (
+        f"Root-Is-Purelib: {str(purelib).lower()}" in (dist_info / "WHEEL").read_text()
+    )
+    if case == "tags":
+        assert "Build: 7custom" in (dist_info / "WHEEL").read_text()
+        assert "Tag: py3-none-" in (dist_info / "WHEEL").read_text()
+    if case == "dynamic-version":
+        assert "Version: 2.3.4" in (dist_info / "METADATA").read_text()
+    assert_environment_restored(previous)
+
+
+@pytest.mark.req("SP-ASHIBA-016")
+@pytest.mark.parametrize("kind", ["wheel", "editable"])
+@pytest.mark.parametrize(
+    ("config", "diagnostic"),
+    [
+        ({"fixture-unknown-setting": "bad"}, "fixture-unknown-setting"),
+        ({"fail": "true"}, "fail setting"),
+        (
+            {"fail": "true", "messages.after-failure": "fixture metadata disabled"},
+            "fixture metadata disabled",
+        ),
+    ],
+    ids=["unknown-setting", "fail", "failure-message"],
+)
+def test_metadata_retains_backend_validation_and_failure(
+    project, tmp_path, monkeypatch, capsys, kind, config, diagnostic
+):
+    """Invalid settings and explicit failure stop metadata before native work."""
+    calls = observe_processes(monkeypatch)
+    previous = dict(os.environ)
+    with pytest.raises(SystemExit) as error:
+        getattr(build, "prepare_metadata_for_build_" + kind)(
+            str(tmp_path / "metadata"), config
+        )
+    assert error.value.code == 7
+    output = capsys.readouterr()
+    assert diagnostic in output.out + output.err
+    assert calls == []
+    assert not (tmp_path / "metadata").exists()
+    assert_environment_restored(previous)
+
+
+@pytest.mark.req("SP-ASHIBA-016")
+@pytest.mark.parametrize("kind", ["wheel", "editable"])
+def test_metadata_handoff_retains_backend_mismatch_check(
+    native_project, tmp_path, kind
+):
+    """A configure callback can set tags; scikit-build-core checks the handoff."""
+    configured = []
+
+    def configure(result, config):
+        configured.append(result.output)
+        return {**config, "wheel.build-tag": "1changed"}
+
+    backend = build.Backend(configure=configure)
+    directory = tmp_path / "metadata"
+    name = getattr(backend, "prepare_metadata_for_build_" + kind)(directory)
+    assert configured == []
+    with pytest.raises(AssertionError, match="Metadata mismatch in WHEEL"):
+        getattr(backend, "build_" + kind)(
+            str(tmp_path / "dist"), metadata_directory=str(directory / name)
+        )
+    assert configured == [tmp_path / "output"]
+
+
+@pytest.mark.req("SP-ASHIBA-016")
+@pytest.mark.req("SP-ASHIBA-015")
+@pytest.mark.parametrize("kind", ["wheel", "editable"])
+def test_failed_override_stops_metadata_without_build_fallback(project, tmp_path, kind):
+    """A fresh frontend reports why an if.failed project cannot prepare metadata."""
+    with (project / "pyproject.toml").open("a") as stream:
+        stream.write(
+            "\n[[tool.scikit-build.overrides]]\nif.failed = true\nwheel.cmake = false\n"
+        )
+    script = """import subprocess
+import sys
+from pathlib import Path
+from ashiba import build
+from ashiba.errors import AshibaError
+from scikit_build_core import build as delegate
+hook = "prepare_metadata_for_build_" + sys.argv[1]
+assert not hasattr(delegate, hook)
+def no_native(*args, **kwargs):
+    raise AssertionError("metadata must not launch a process")
+subprocess.run = no_native
+try:
+    getattr(build, hook)(sys.argv[2])
+except AshibaError as error:
+    assert error.operation == hook
+    assert "scikit-build-core" in error.reason
+    assert "if.failed" in error.reason
+    assert "override" in error.next_action
+    assert not Path(sys.argv[2]).exists()
+else:
+    raise AssertionError("an unavailable metadata hook must fail")
+"""
+    subprocess.run(
+        [sys.executable, "-c", script, kind, str(tmp_path / "metadata")],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
 
 
 @pytest.mark.req("SP-ASHIBA-004")
 @pytest.mark.req("SP-ASHIBA-005")
+@pytest.mark.req("SP-ASHIBA-039")
 def test_preparation_only_wrapper_imports_without_scikit_build_core(tmp_path):
     """Import needs no optional backend; a hook explains the missing requirement."""
     script = """import importlib.abc
@@ -514,10 +783,11 @@ class Block(importlib.abc.MetaPathFinder):
         if fullname.startswith("scikit_build_core"):
             raise ModuleNotFoundError(fullname, name="scikit_build_core")
 sys.meta_path.insert(0, Block())
-from ashiba.build import prepare, extract_recipe_archive, Backend
+from ashiba.build import *
 from ashiba.errors import AshibaError
 assert callable(prepare)
 assert callable(extract_recipe_archive)
+assert callable(conan_environment)
 try:
     Backend().get_requires_for_build_wheel()
 except AshibaError as error:
@@ -538,6 +808,13 @@ else:
         "get_requires_for_build_editable",
         "get_requires_for_build_sdist",
         "build_sdist",
+        pytest.param(
+            "prepare_metadata_for_build_wheel", marks=pytest.mark.req("SP-ASHIBA-016")
+        ),
+        pytest.param(
+            "prepare_metadata_for_build_editable",
+            marks=pytest.mark.req("SP-ASHIBA-016"),
+        ),
     ],
 )
 def test_query_and_sdist_delegate_failure_restores_caller_environment(
@@ -553,11 +830,18 @@ def test_query_and_sdist_delegate_failure_restores_caller_environment(
         os.environ.pop("PATH", None)
         raise RuntimeError("external backend/plugin failed")
 
-    monkeypatch.setattr(delegate, hook, failed)
+    if hook.startswith("prepare_metadata_for_build_"):
+        from scikit_build_core.build import wheel
+
+        monkeypatch.setattr(wheel, "_build_wheel_impl_impl", failed)
+    else:
+        monkeypatch.setattr(delegate, hook, failed)
     previous = dict(os.environ)
     with pytest.raises(RuntimeError, match="external backend/plugin failed"):
         if hook == "build_sdist":
             getattr(build, hook)(str(tmp_path / "sdist"))
+        elif hook.startswith("prepare_metadata_for_build_"):
+            getattr(build, hook)(str(tmp_path / "metadata"))
         else:
             getattr(build, hook)()
     assert_environment_restored(previous)
@@ -1179,3 +1463,58 @@ def test_sdist_rejects_different_locked_references_before_creating_archive(
     assert not any(command[1] in ("export", "install", "source") for command in calls)
     assert not any(Path(command[0]).stem == "gh" for command in calls)
     assert not output.exists()
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.parametrize(
+    "python_project", [True, False], ids=["pyproject", "standalone"]
+)
+def test_hook_and_wheel_command_use_the_same_platform_profiles(
+    native_project, tmp_path, monkeypatch, python_project, capsys
+):
+    """The wheel hook and wheel-purpose command pass the same file-selected profiles."""
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+    for name in os.environ:
+        if name.startswith("ASHIBA_") and name != "ASHIBA_PACKAGE_STORAGE":
+            monkeypatch.delenv(name)
+    for role in ("host", "build"):
+        (native_project / f"wheel-{role}").write_bytes(
+            (native_project / "profile").read_bytes()
+        )
+    config = native_project / "pyproject.toml"
+    contents, inputs = config.read_text().split("[tool.ashiba]\n")
+    if python_project:
+        prefix = "tool.ashiba."
+    else:
+        config.write_text(contents)
+        config = native_project / "ashiba.toml"
+        inputs = 'conan-version = "2.34.0"\n' + inputs
+        prefix = ""
+    config.write_text(
+        (contents + "[tool.ashiba]\n" if python_project else "")
+        + inputs
+        + (
+            f"[{prefix}platforms.linux-x86_64]\n"
+            f"[{prefix}platforms.windows-x86_64]\n"
+            'host-profile = "./missing-windows-profile"\n'
+            f"[{prefix}purposes.wheel.platforms.linux-x86_64]\n"
+            'host-profile = "./wheel-host"\nbuild-profile = "./wheel-build"\n'
+        )
+    )
+    calls = observe_processes(monkeypatch)
+    wheel = build.build_wheel(str(tmp_path / "dist"))
+    assert (tmp_path / "dist" / wheel).is_file()
+    assert cli.main(["prepare", str(native_project), "--purpose", "wheel"]) == 0
+    capsys.readouterr()
+    installs = [
+        call for call in calls if isinstance(call, list) and call[1:2] == ["install"]
+    ]
+    assert len(installs) == 2
+    for install in installs:
+        assert install[install.index("--profile:host") + 1] == str(
+            native_project / "wheel-host"
+        )
+        assert install[install.index("--profile:build") + 1] == str(
+            native_project / "wheel-build"
+        )

@@ -16,7 +16,7 @@ requirements and put the wrapper on `backend-path`:
 
 ```toml
 [build-system]
-requires = ["ashiba==0.4.1", "conan==2.34.0", "scikit-build-core>=1.1,<2"]
+requires = ["ashiba==0.5.0", "conan==2.34.0", "scikit-build-core>=1.1,<2"]
 build-backend = "backend"
 backend-path = ["_build"]
 
@@ -38,6 +38,8 @@ from ashiba.build import (
     get_requires_for_build_editable,
     get_requires_for_build_sdist,
     get_requires_for_build_wheel,
+    prepare_metadata_for_build_editable,
+    prepare_metadata_for_build_wheel,
 )
 ```
 
@@ -54,6 +56,16 @@ It does not install Conan as its own dependency. Requirement hooks do not fetch
 or install native dependencies or add the Python CMake and Ninja packages.
 Each wheel or editable build prepares the native dependencies once before
 calling scikit-build-core.
+
+`prepare_metadata_for_build_wheel(metadata_directory, config_settings=None)`
+and `prepare_metadata_for_build_editable(...)` return the name of a `.dist-info`
+directory without preparing Conan dependencies or running CMake configure or
+build steps. The hooks preserve scikit-build-core's original platlib/purelib
+selection while disabling CMake. If the consumer uses an `if.system-cmake`
+override, scikit-build-core queries the CMake version to evaluate that condition.
+Projects with an `if.failed` override cannot prepare metadata separately:
+scikit-build-core omits those hooks because a failed native build may change
+the metadata. ashiba reports the reason and next action without starting a build.
 
 Include `_build/backend.py`, the Conan inputs, and any adjacent C++ sources in
 the consumer's sdist configuration. Paths such as `../cpp` are supported in a
@@ -92,6 +104,8 @@ backend = Backend(settings=inputs, configure=configure)
 get_requires_for_build_wheel = backend.get_requires_for_build_wheel
 get_requires_for_build_editable = backend.get_requires_for_build_editable
 get_requires_for_build_sdist = backend.get_requires_for_build_sdist
+prepare_metadata_for_build_wheel = backend.prepare_metadata_for_build_wheel
+prepare_metadata_for_build_editable = backend.prepare_metadata_for_build_editable
 build_wheel = backend.build_wheel
 build_editable = backend.build_editable
 build_sdist = backend.build_sdist
@@ -99,11 +113,66 @@ build_sdist = backend.build_sdist
 
 `Settings` and `PreparationResult` are also exported by `ashiba.build` for type
 annotations. `PreparationResult` exposes `output`, `toolchain`, `environment`,
-`conan_home`, `package_storage`, `recipe_references`, `restore_report`, and
-`recipe_folders`. Recipes-only and fetch-only preparation return no toolchain.
+`conan_home`, `package_storage`, `recipe_references`, `restore_report`,
+`recipe_folders`, `install_graph`, and `built_packages`. `install_graph` points to
+`output/install-graph.json`, which preserves the JSON returned by
+`conan install --format=json`. `built_packages` is a sorted tuple of unique
+`<name>/<version>[@<user>[/<channel>]]#<recipe revision>:<package ID>` references
+for packages whose Conan graph status is `Build`; cached packages are omitted.
+The tuple is empty when no packages were built from source. Preparation that
+skips installation returns `install_graph=None` and `built_packages=()`.
+Recipes-only and fetch-only preparation also return no toolchain.
 The caller's environment is restored after each backend call, including failures.
 A configured scikit-build-core `build-dir` and its toolchain remain available
 after a build; otherwise the backend uses a temporary native build directory.
+
+### Share metadata and tag settings before preparation
+
+Metadata hooks do not call `Backend.settings` or `Backend.configure`. The first
+callback supplies preparation inputs; the second needs the build's
+`PreparationResult`.
+Put settings that affect metadata or wheel tags in `[tool.scikit-build]`, where
+both metadata and build hooks can read them, for example:
+
+```toml
+[tool.scikit-build]
+wheel.platlib = true
+wheel.py-api = "cp312"
+```
+
+If a wrapper computes these settings, apply the same transformation to each
+hook's `config_settings` before calling ashiba. For example, a wheel and its
+metadata can share a Python tag choice through these two wrapper functions:
+
+```python
+from ashiba.build import Backend
+
+backend = Backend()
+
+
+def common_settings(config_settings):
+    return {**(config_settings or {}), "wheel.py-api": "cp312"}
+
+
+def prepare_metadata_for_build_wheel(metadata_directory, config_settings=None):
+    return backend.prepare_metadata_for_build_wheel(
+        metadata_directory, common_settings(config_settings)
+    )
+
+
+def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+    return backend.build_wheel(
+        wheel_directory, common_settings(config_settings), metadata_directory
+    )
+```
+
+Use the same transformation for editable builds, their metadata, requirement
+queries, and sdist creation. `configure` can still return any scikit-build-core
+keys; ashiba does not inspect them. When a frontend passes the prepared
+`.dist-info` path as `metadata_directory`, scikit-build-core compares the build's
+metadata with those files and rejects a mismatch. Settings that depend on
+preparation must therefore leave metadata and wheel tags consistent with the
+inputs used by the metadata hook.
 
 ### Wrap every hook in product-specific work
 
@@ -133,13 +202,17 @@ def enclosed(hook):
 get_requires_for_build_wheel = enclosed(backend.get_requires_for_build_wheel)
 get_requires_for_build_editable = enclosed(backend.get_requires_for_build_editable)
 get_requires_for_build_sdist = enclosed(backend.get_requires_for_build_sdist)
+prepare_metadata_for_build_wheel = enclosed(backend.prepare_metadata_for_build_wheel)
+prepare_metadata_for_build_editable = enclosed(
+    backend.prepare_metadata_for_build_editable
+)
 build_wheel = enclosed(backend.build_wheel)
 build_editable = enclosed(backend.build_editable)
 build_sdist = enclosed(backend.build_sdist)
 ```
 
-If the consumer provides additional hooks, including metadata hooks, enclose
-those in the same context manager. ashiba exports the six hooks shown above.
+ashiba exports the eight hooks shown above. If the consumer provides additional
+hooks, enclose those in the same context manager.
 The `product_build` module and its `sources_and_licenses` context manager are
 consumer code and must be included in the consumer's sdist.
 
@@ -170,6 +243,41 @@ finally:
 `PreparationResult` without changing the caller's environment. A supplied
 `toolchain` skips Conan operations. The consumer owns the alternate backend's
 hooks, environment scope, and conversion of preparation results to its inputs.
+
+### Read a generated build or run environment
+
+`ashiba.build.conan_environment(generators, *, kind="build", environ=None)`
+returns the complete environment after applying `conanbuild` or `conanrun` from
+an existing generators directory. The directory may come from ashiba preparation
+or a separate `conan install`; calling `prepare` first is unnecessary.
+
+```python
+import subprocess
+from pathlib import Path
+
+from ashiba.build import conan_environment
+
+generators = Path("build/consumer/generators")
+subprocess.run(
+    ["cmake", "--build", "build"],
+    env=conan_environment(generators),
+    check=True,
+)
+subprocess.run(
+    ["ctest", "--test-dir", "build"],
+    env=conan_environment(generators, kind="run"),
+    check=True,
+)
+```
+
+`kind` accepts only `"build"` (the default) and `"run"`. Build activation includes
+MSVC on Windows; run activation supplies runtime dependencies such as DLL paths.
+Use Conan's `VirtualRunEnv` generator when runtime dependencies need activation.
+`environ=None` uses the current process environment as the base; `environ={}`
+starts without inherited variables. The returned mapping excludes GitHub tokens
+and variables pointing to the consumer's Git repository. The function leaves
+the caller's environment unchanged, including on failure. An unsupported kind
+or missing selected script raises `AshibaError` with the operation and next action.
 
 ### Extract recipes for product-specific work
 
@@ -251,10 +359,11 @@ cache directories are created during preparation, not while reading settings.
 | `remotes` | Nonempty list of distinct Conan remote names; default `["conancenter"]`. Online modes require Conan's name matching to select exactly the declared names before resolving the graph. Offline mode ignores the list. |
 | `conan-version` | Exact `X.Y.Z`, required only in `ashiba.toml`. Python projects use one `conan==X.Y.Z` in `[build-system].requires` instead. |
 | `purposes` | Tables named `wheel`, `cpp`, and `test` that override settings for that purpose. |
+| `platforms` | Tables named `linux-x86_64` and `windows-x86_64` that override settings for the running platform. Allowed at the base and inside each purpose table. |
 
-Purpose tables may override every setting except `conan-version`. Tables such
-as `options`, `conf`, and `recipes` replace the base table rather than merging
-its individual entries. Python hooks use `wheel`; the command defaults to `cpp`.
+Purpose and platform tables may override every setting except `conan-version`.
+Tables such as `options`, `conf`, `recipes`, and `binaries` replace the entire
+lower-priority value. Python hooks use `wheel`; the command defaults to `cpp`.
 For example:
 
 ```toml
@@ -265,6 +374,47 @@ options = { "*:shared" = true }
 ```
 
 In `ashiba.toml`, the corresponding table is `[purposes.test]`.
+
+Platform selection uses `sys.platform` and `platform.machine()` in the shared
+settings reader. Linux x86_64 selects `linux-x86_64`; Windows `win32` with
+`AMD64` selects `windows-x86_64`. Both `x86_64` and `AMD64` CPU spellings are
+accepted without regard to case. For example, add these tables to a Python
+project's base configuration:
+
+```toml
+[tool.ashiba.platforms.linux-x86_64]
+host-profile = "./profiles/linux-host"
+build-profile = "./profiles/linux-build"
+
+[tool.ashiba.platforms.windows-x86_64]
+host-profile = "./profiles/windows-host"
+build-profile = "./profiles/windows-build"
+
+[tool.ashiba.purposes.test]
+output = "build/tests"
+options = { "*:shared" = true }
+
+[tool.ashiba.purposes.test.platforms.linux-x86_64]
+
+[tool.ashiba.purposes.test.platforms.windows-x86_64]
+host-profile = "./profiles/windows-test"
+```
+
+On Windows, the `test` purpose uses `windows-test` as the host profile,
+`windows-build` as the build profile, and `build/tests` as the output. On Linux,
+the empty purpose platform row inherits the Linux profiles and the purpose's
+output and options. For `ashiba.toml`, remove the `tool.ashiba.` prefix from
+these table names.
+
+Every base or selected purpose table that declares `platforms` must include a
+row for the running platform. A missing row stops settings loading and names
+the row to add; an empty row inherits the enclosing scope's values. Scopes
+without `platforms` use their ordinary settings. Unknown platform names and
+unsupported hosts stop loading when platform selection is requested. Platform
+rows cannot contain further `platforms` or `purposes` tables. Relative paths
+retain the configuration and external declaration directory rules; files for
+unselected platforms need not exist. Sdist recipe inclusion uses the same
+platform and purpose selection.
 
 ### Recipe archives
 
@@ -388,7 +538,7 @@ request Conan user presets in the source directory, explicitly set
 Install the tools for a standalone C++ project, then prepare its `ashiba.toml`:
 
 ```sh
-uv tool install ashiba==0.4.1
+uv tool install ashiba==0.5.0
 uv tool install conan==2.34.0
 ashiba prepare . --purpose cpp --stage all
 ```
@@ -409,8 +559,9 @@ ashiba prepare . --purpose cpp --stage all
 | `--package-storage` | `ASHIBA_PACKAGE_STORAGE` | Conan package storage directory. |
 | `--remote-binaries` / `--no-remote-binaries` | `ASHIBA_REMOTE_BINARIES` | `1` or `0` in the environment. |
 
-Priority is **command arguments > environment variables > selected purpose
-settings > base file settings**. `load_settings(project, *, purpose="wheel",
+Priority is **command arguments > environment variables > selected purpose's
+platform settings > selected purpose settings > base platform settings > base
+file settings**. `load_settings(project, *, purpose="wheel",
 overrides=None, environ=None)` applies the same precedence: `overrides` uses the
 hyphenated TOML names for the nine build choices in the table. Purpose selection
 is an explicit argument, not an `ASHIBA_*` variable.
@@ -426,13 +577,64 @@ ashiba prepare . --stage install --conan-home build/cache/home --package-storage
 ```
 
 On success, the command prints JSON with `output`, `toolchain`, `conan_home`,
-`package_storage`, `restore_report`, and `activation`. Activation paths are
-`activation["sh"]` for a POSIX shell and `activation["cmd"]` for Windows cmd when
-Conan generated those scripts. Source the returned `conanbuild.sh` path on
-Linux or `call` the returned `conanbuild.bat` path in Windows cmd, then invoke
-CMake in that shell using the returned toolchain path. Exit codes are `0` for
+`package_storage`, `restore_report`, `install_graph`, `built_packages`, and
+`activation`. `install_graph` is the path to `output/install-graph.json` and
+`built_packages` lists the complete source-built package references, sorted and
+deduplicated. When no packages were built from source, the list is empty.
+Stages `recipes` and `fetch` return `install_graph: null` and
+`built_packages: []`. Each `activation` value is a script path string:
+
+| Key | Environment | Script |
+| --- | --- | --- |
+| `sh` | Build, POSIX shell | `conanbuild.sh` |
+| `cmd` | Build, Windows cmd, including MSVC | `conanbuild.bat` |
+| `run_sh` | Runtime, POSIX shell | `conanrun.sh` |
+| `run_cmd` | Runtime, Windows cmd | `conanrun.bat` |
+
+Only generated scripts appear. Recipes and fetch stages return an empty
+`activation`; disabling Conan's run environment generation omits `run_sh` and
+`run_cmd` while preparation still succeeds. For example, Linux full preparation
+can return:
+
+```json
+{
+  "output": "/project/build/ashiba",
+  "toolchain": "/project/build/ashiba/conan_toolchain.cmake",
+  "conan_home": "/project/build/ashiba/home",
+  "package_storage": "/project/build/ashiba/packages",
+  "restore_report": null,
+  "install_graph": "/project/build/ashiba/install-graph.json",
+  "built_packages": [],
+  "activation": {
+    "sh": "/project/build/ashiba/conanbuild.sh",
+    "run_sh": "/project/build/ashiba/conanrun.sh"
+  }
+}
+```
+
+Source the returned build script on Linux or `call` it in Windows cmd, then
+invoke CMake in that shell using the returned toolchain path. Apply the run
+script in the shell used to execute tests or consumers. Exit codes are `0` for
 success, `1` for a settings or preparation failure, and `2` for invalid command
 arguments. Errors describe the failed operation and the next action.
+
+When `conan install`, `conan graph info`, or `conan export` fails, preparation
+records Conan's standard output and standard error as UTF-8 under the selected
+output directory and includes the log path in the error:
+
+| Failed operation | Log file relative to the output directory |
+|---|---|
+| Dependency installation (`conan install`) | `logs/install-dependencies.log` |
+| Build tool binary check (`conan graph info`) | `logs/check-build-tool-binaries.log` |
+| Recipe export (`conan export`) | `logs/export-recipe.log` |
+
+Each file contains the latest failure for that operation, with standard output
+followed by standard error. Read the log for Conan's explanation, then follow
+the error's next action. If the log cannot be written, the error still identifies
+the original failed operation and the log path that could not be written.
+Authenticated archive downloads, binary tool downloads, and binary restoration
+do not record command output. Do not embed credentials in Conan remote URLs;
+Conan may include those URLs in diagnostics. Use `conan remote login` instead.
 
 ## SDK archives and stub generation
 

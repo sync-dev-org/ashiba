@@ -4,6 +4,7 @@ import gzip
 import os
 import shutil
 import tarfile
+import tomllib
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
@@ -11,7 +12,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ashiba.errors import AshibaError
-from ashiba.preparation import PreparationResult, extract_recipe_archive, prepare
+from ashiba.preparation import (
+    PreparationResult,
+    conan_environment,
+    extract_recipe_archive,
+    prepare,
+)
 from ashiba.settings import Settings, load_sdist_settings, load_settings
 
 __all__ = [
@@ -21,9 +27,12 @@ __all__ = [
     "load_settings",
     "prepare",
     "extract_recipe_archive",
+    "conan_environment",
     "get_requires_for_build_wheel",
     "get_requires_for_build_editable",
     "get_requires_for_build_sdist",
+    "prepare_metadata_for_build_wheel",
+    "prepare_metadata_for_build_editable",
     "build_wheel",
     "build_editable",
     "build_sdist",
@@ -68,6 +77,13 @@ def _config(config_settings: _Config | None) -> dict[str, str | list[str]]:
     }
 
 
+def _disable_cmake(config: dict[str, str | list[str]]) -> None:
+    """Suppress native tools inside an environment restored by the caller."""
+    config.update({"wheel.cmake": "false", "sdist.cmake": "false"})
+    # scikit-build-core reads environment values before config settings.
+    os.environ.update(SKBUILD_WHEEL_CMAKE="false", SKBUILD_SDIST_CMAKE="false")
+
+
 class Backend:
     """Bind preparation inputs and an optional post-preparation configuration step.
 
@@ -76,6 +92,8 @@ class Backend:
     ``configure(result, config_settings)`` returns the settings to delegate; the
     result includes the output directory and complete generated environment.
     Wrap individual methods in the consumer module for source/license staging.
+    Metadata methods skip both callbacks; share metadata/tag settings in the
+    project's scikit-build-core settings or transform inputs in the wrapper.
     """
 
     def __init__(
@@ -89,10 +107,8 @@ class Backend:
 
     def _requirements(self, hook: str, config_settings: _Config | None) -> list[str]:
         config = _config(config_settings)
-        config.update({"wheel.cmake": "false", "sdist.cmake": "false"})
         with _environment():
-            # scikit-build-core reads environment values before config settings.
-            os.environ.update(SKBUILD_WHEEL_CMAKE="false", SKBUILD_SDIST_CMAKE="false")
+            _disable_cmake(config)
             return getattr(_delegate(), hook)(config)
 
     def get_requires_for_build_wheel(self, config_settings=None):
@@ -103,6 +119,63 @@ class Backend:
 
     def get_requires_for_build_sdist(self, config_settings=None):
         return self._requirements("get_requires_for_build_sdist", config_settings)
+
+    def _metadata(self, kind, metadata_directory, config_settings):
+        config = _config(config_settings)
+        hook = "prepare_metadata_for_build_" + kind
+        with _environment():
+            metadata_hook = getattr(_delegate(), hook, None)
+            if metadata_hook is None:
+                raise AshibaError(
+                    hook,
+                    "scikit-build-core does not expose metadata hooks when an "
+                    "if.failed override is present",
+                    "remove the if.failed override to prepare metadata without a build",
+                )
+            from scikit_build_core._logging import rich_error, rich_print
+            from scikit_build_core.build._init import setup_logging
+            from scikit_build_core.build.common_wheel_helpers import get_targetlib
+            from scikit_build_core.build.wheel import _build_wheel_impl_impl
+            from scikit_build_core.settings.skbuild_read_settings import SettingsReader
+
+            with Path("pyproject.toml").open("rb") as stream:
+                pyproject = tomllib.load(stream)
+            reader = SettingsReader(pyproject, config, state=kind)
+            native = reader.settings
+            # Preserve the public hook's checks before its private core:
+            # scikit-build-core 1.1.2 build/wheel.py:238-250.
+            setup_logging(native.logging.level)
+            reader.validate_may_exit()
+            if native.fail:
+                if native.messages.after_failure:
+                    rich_print(native.messages.after_failure)
+                    raise SystemExit(7)
+                rich_error(
+                    "scikit-build-core's fail setting was enabled. Exiting immediately."
+                )
+            native.wheel.platlib = get_targetlib(native) == "platlib"
+            native.wheel.cmake = native.sdist.cmake = False
+            # scikit-build-core 1.1.2: private _build_wheel_impl_impl in
+            # build/wheel.py:309-511 consumes resolved settings and returns
+            # dist-info without re-evaluating overrides.
+            return _build_wheel_impl_impl(
+                None,
+                str(metadata_directory),
+                editable=kind == "editable",
+                state="metadata_" + kind,
+                settings=native,
+                pyproject=pyproject,
+            ).wheel_filename
+
+    def prepare_metadata_for_build_wheel(
+        self, metadata_directory, config_settings=None
+    ):
+        return self._metadata("wheel", metadata_directory, config_settings)
+
+    def prepare_metadata_for_build_editable(
+        self, metadata_directory, config_settings=None
+    ):
+        return self._metadata("editable", metadata_directory, config_settings)
 
     def _build(
         self,
@@ -302,6 +375,8 @@ _backend = Backend()
 get_requires_for_build_wheel = _backend.get_requires_for_build_wheel
 get_requires_for_build_editable = _backend.get_requires_for_build_editable
 get_requires_for_build_sdist = _backend.get_requires_for_build_sdist
+prepare_metadata_for_build_wheel = _backend.prepare_metadata_for_build_wheel
+prepare_metadata_for_build_editable = _backend.prepare_metadata_for_build_editable
 build_wheel = _backend.build_wheel
 build_editable = _backend.build_editable
 build_sdist = _backend.build_sdist

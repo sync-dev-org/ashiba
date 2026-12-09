@@ -233,6 +233,158 @@ def test_invalid_locked_recipe_references_stop_before_export(
     assert "locked reference" in caught.value.next_action
 
 
+@pytest.mark.req("SP-ASHIBA-040")
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.parametrize("blocked_log", [False, True], ids=["recorded", "unwritable"])
+def test_failed_export_records_both_streams_or_reports_the_original_failure(
+    tmp_path, environment, blocked_log
+):
+    """Failed exports preserve both streams or report a log write failure."""
+    output = tmp_path / "preparation output"
+    conan = gateway.checked_conan(VERSION, output, environ=environment)
+    recipe = tmp_path / "broken-recipe"
+    recipe.mkdir()
+    (recipe / "conanfile.py").write_text(
+        "from conan import ConanFile\nimport sys\n"
+        "class Broken(ConanFile):\n"
+        "    def export(self):\n"
+        "        print('EXPORT_STDOUT 診断', file=sys.stdout)\n"
+        "        print('EXPORT_STDERR 診断', file=sys.stderr)\n"
+        "        raise Exception('fixture export failure')\n",
+        encoding="utf-8",
+    )
+    log = output / "logs" / "export-recipe.log"
+    if blocked_log:
+        log.mkdir(parents=True)
+    with pytest.raises(AshibaError) as caught:
+        conan.export_recipe(recipe, "broken/1.0#" + "0" * 32)
+    assert caught.value.operation == "export recipe"
+    assert "external command failed" in caught.value.reason
+    assert str(log) in str(caught.value)
+    assert caught.value.next_action
+    if blocked_log:
+        assert "cannot write" in caught.value.reason
+    else:
+        diagnostic = log.read_text(encoding="utf-8")
+        assert "EXPORT_STDOUT 診断" in diagnostic
+        assert "EXPORT_STDERR 診断" in diagnostic
+        assert "fixture export failure" in diagnostic
+
+
+@pytest.fixture
+def install_graph(tmp_path, environment):
+    """Export a local graph with cached, host and build-context dependencies."""
+    output = tmp_path / "out"
+    conan = gateway.checked_conan(VERSION, output, environ=environment)
+    profile = tmp_path / "profile"
+    profile.write_text("[settings]\nos=Linux\narch=x86_64\n")
+    references = {}
+    for name in ("cached", "zeta", "alpha"):
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / "conanfile.py").write_text(
+            "from conan import ConanFile\nclass Package(ConanFile):\n"
+            f"    name = {name!r}\n    version = '1.0'\n"
+            "    package_type = 'application'\n"
+        )
+        reference = name + ("/1.0@team/stable" if name == "zeta" else "/1.0")
+        references[name] = conan.export_recipe(folder, reference + "#" + "0" * 32)
+        if name == "cached":
+            subprocess.run(
+                [
+                    conan.executable,
+                    "create",
+                    str(folder),
+                    "-pr:h",
+                    str(profile),
+                    "-pr:b",
+                    str(profile),
+                    "--no-remote",
+                ],
+                env=conan.environment,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+    consumer = tmp_path / "conanfile.py"
+    consumer.write_text(
+        "from conan import ConanFile\nclass Consumer(ConanFile):\n"
+        "    requires = 'zeta/1.0@team/stable', 'alpha/1.0', 'cached/1.0'\n"
+        "    tool_requires = 'zeta/1.0@team/stable'\n"
+        "    generators = 'VirtualBuildEnv'\n"
+    )
+    graph = (
+        str(consumer),
+        "-pr:h",
+        str(profile),
+        "-pr:b",
+        str(profile),
+        "--no-remote",
+    )
+    resolved = subprocess.run(
+        [conan.executable, "graph", "info", *graph, "--format=json"],
+        env=conan.environment,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    nodes = json.loads(resolved.stdout)["graph"]["nodes"].values()
+    expected = {
+        node["name"]: references[node["name"]] + ":" + node["package_id"]
+        for node in nodes
+        if node["name"] in references
+    }
+    return conan, graph, output, expected
+
+
+@pytest.mark.req("SP-ASHIBA-038")
+@pytest.mark.parametrize(
+    "cached", [False, True], ids=["missing-binaries", "all-cached"]
+)
+def test_install_records_exact_graph_and_sorted_unique_built_references(
+    install_graph, monkeypatch, cached
+):
+    """Install preserves Conan's JSON and reports only packages built from source."""
+    conan, graph, output, expected = install_graph
+    if cached:
+        conan.install(graph, output, offline=False)
+    stdout = []
+    real_run = subprocess.run
+
+    def run(command, **kwargs):
+        result = real_run(command, **kwargs)
+        if command[1:2] == ["install"]:
+            stdout.append(result.stdout)
+        return result
+
+    monkeypatch.setattr(subprocess, "run", run)
+    generators, graph_path, built_packages = conan.install(
+        graph, output, offline=cached
+    )
+    assert generators == output
+    assert graph_path == output / "install-graph.json"
+    assert len(stdout) == 1
+    assert graph_path.read_bytes() == stdout[0].encode("utf-8")
+    assert built_packages == (() if cached else (expected["alpha"], expected["zeta"]))
+    nodes = json.loads(stdout[0])["graph"]["nodes"].values()
+    zeta = [node for node in nodes if node["name"] == "zeta"]
+    assert {node["context"] for node in zeta} == {"host", "build"}
+    assert all(node["binary"] == ("Cache" if cached else "Build") for node in zeta)
+
+
+@pytest.mark.req("SP-ASHIBA-012")
+def test_unwritable_install_graph_stops_with_operation_and_next_action(install_graph):
+    """A recording failure is actionable even after Conan installs successfully."""
+    conan, graph, output, _ = install_graph
+    (output / "install-graph.json").mkdir(parents=True)
+    with pytest.raises(AshibaError) as caught:
+        conan.install(graph, output, offline=False)
+    assert caught.value.operation == "record install graph"
+    assert "install-graph.json" in caught.value.reason
+    assert "output" in caught.value.next_action
+    assert "writable" in caught.value.next_action
+
+
 @pytest.mark.req("SP-ASHIBA-010")
 @pytest.mark.parametrize(
     ("location", "needs_token"),
@@ -253,6 +405,7 @@ def test_only_github_release_asset_api_urls_receive_the_github_token(
 
 @pytest.mark.req("SP-ASHIBA-010")
 @pytest.mark.req("SP-ASHIBA-029")
+@pytest.mark.req("SP-ASHIBA-040")
 @pytest.mark.parametrize("private", [False, True], ids=["anonymous", "private"])
 @pytest.mark.parametrize("fails", [False, True], ids=["success", "download-failure"])
 def test_downloads_erase_credentials_and_do_not_expose_tokens(
@@ -351,6 +504,7 @@ def test_downloads_erase_credentials_and_do_not_expose_tokens(
     output = capsys.readouterr()
     assert token not in output.out + output.err
     assert not list(tmp_path.rglob("source_credentials.json"))
+    assert not (tmp_path / "out" / "logs").exists()
     assert all(
         token.encode() not in path.read_bytes()
         for path in tmp_path.rglob("*")

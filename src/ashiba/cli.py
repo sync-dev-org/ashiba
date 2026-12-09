@@ -36,7 +36,7 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     command = commands.add_parser(
         "prepare",
-        help="prepare Conan dependencies and report build environment script paths",
+        help="prepare Conan dependencies and report build and run script paths",
         description=(
             "Read ashiba.toml or pyproject.toml [tool.ashiba] "
             "and prepare dependencies. "
@@ -45,10 +45,13 @@ def _parser() -> argparse.ArgumentParser:
         ),
         epilog=(
             "Success prints JSON with toolchain, output, Conan home, package storage, "
-            "restore report and activation script paths. On Linux, source the "
+            "restore report, install graph, source-built packages and activation "
+            "script paths. On Linux, source the "
             "activation.sh path; on Windows cmd, call the activation.cmd path. "
-            "Activate the script in the shell used for the build. Exit codes: "
-            "0 success, 1 preparation or settings failure, 2 invalid arguments."
+            "Use activation.run_sh or activation.run_cmd for runtime dependencies. "
+            "Activate the script in the shell used for the build or execution. "
+            "Exit codes: 0 success, 1 preparation or settings failure, "
+            "2 invalid arguments."
         ),
     )
     command.add_argument(
@@ -99,7 +102,12 @@ def _parser() -> argparse.ArgumentParser:
 def _result_document(result: PreparationResult) -> dict:
     activation = {}
     if result.toolchain is not None:
-        for shell, filename in (("sh", "conanbuild.sh"), ("cmd", "conanbuild.bat")):
+        for shell, filename in (
+            ("sh", "conanbuild.sh"),
+            ("cmd", "conanbuild.bat"),
+            ("run_sh", "conanrun.sh"),
+            ("run_cmd", "conanrun.bat"),
+        ):
             script = result.toolchain.parent / filename
             if script.is_file():
                 activation[shell] = str(script)
@@ -111,6 +119,10 @@ def _result_document(result: PreparationResult) -> dict:
         "restore_report": str(result.restore_report)
         if result.restore_report is not None
         else None,
+        "install_graph": str(result.install_graph)
+        if result.install_graph is not None
+        else None,
+        "built_packages": list(result.built_packages),
         "activation": activation,
     }
 

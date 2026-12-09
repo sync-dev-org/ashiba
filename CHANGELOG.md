@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.5.0
+
+New features. There are no breaking changes or migrations.
+
+- Add `platforms.linux-x86_64` and `platforms.windows-x86_64` in the base and
+  purpose tables of either configuration file. Hooks and `ashiba prepare`
+  select the running platform's settings with purpose platform, purpose,
+  base platform, then base precedence; environment variables and command
+  arguments retain higher priority. Settings tables replace whole values.
+  Declared platform scopes require an explicit row for the running platform;
+  empty rows inherit, and missing rows identify the table to add. Unknown
+  platform names and unsupported hosts stop loading when platform tables
+  apply. Relative paths and sdist recipe inclusion use the selected values.
+- Add `ashiba.build.conan_environment` to obtain the build or runtime environment
+  from an existing Conan generators directory, including directories generated
+  by a separate graph. Activation leaves the caller's environment unchanged.
+- Include generated runtime activation script paths as `run_sh` and `run_cmd`
+  in the `ashiba prepare` JSON `activation` object, alongside `sh` and `cmd`.
+- Record standard output and standard error from failed Conan installation,
+  dependency graph inspection, and recipe export in the preparation output's
+  `logs/` directory, and include the log path and next action in the error.
+  Authenticated retrieval and binary restoration output remains private.
+- Preserve `conan install --format=json` output in `output/install-graph.json`.
+  Return its path as `install_graph` and sorted, unique full references of
+  packages built from source as `built_packages` in preparation results and
+  `ashiba prepare` JSON. Preparation that skips installation returns no graph
+  path and an empty list.
+- Export `prepare_metadata_for_build_wheel` and
+  `prepare_metadata_for_build_editable` from `ashiba.build` and `Backend`, so
+  frontends can obtain metadata without Conan preparation or a CMake configure
+  and build. The hooks preserve scikit-build-core's platlib/purelib choice and
+  wheel tags. Declare metadata and tag settings in `[tool.scikit-build]` or
+  apply the same wrapper transformation to metadata and build hooks; preparation
+  callbacks are not called for metadata. An `if.failed` override stops metadata
+  preparation with an explanation instead of starting a native build.
+
 ## 0.4.1
 
 Bug fix. No migration is required.

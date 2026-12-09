@@ -17,7 +17,12 @@ from ashiba.errors import AshibaError
 from ashiba.gateway import Conan, build_environment, checked_conan
 from ashiba.settings import Settings
 
-__all__ = ["prepare", "PreparationResult", "extract_recipe_archive"]
+__all__ = [
+    "prepare",
+    "PreparationResult",
+    "extract_recipe_archive",
+    "conan_environment",
+]
 
 
 @dataclass(frozen=True)
@@ -34,6 +39,23 @@ class PreparationResult:
     recipe_folders: Mapping[str, Path] = field(
         default_factory=lambda: MappingProxyType({})
     )
+    install_graph: Path | None = None
+    built_packages: tuple[str, ...] = ()
+
+
+def conan_environment(
+    generators: str | Path,
+    *,
+    kind: str = "build",
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Read an existing conanbuild or conanrun environment without preparing again.
+
+    The directory may come from any Conan graph. None uses the caller's current
+    environment as a base; an empty mapping uses no inherited variables.
+    Activation runs in a child, leaving the caller unchanged even on failure.
+    """
+    return build_environment(Path(generators).resolve(), kind=kind, environ=environ)
 
 
 def extract_recipe_archive(
@@ -272,7 +294,7 @@ def prepare(
             report_path,
             folders,
         )
-    generators = conan.install(
+    generators, install_graph, built_packages = conan.install(
         graph, settings.output, offline=settings.mode == "offline"
     )
     generated_toolchain = generators / "conan_toolchain.cmake"
@@ -292,6 +314,8 @@ def prepare(
         references,
         report_path,
         folders,
+        install_graph,
+        built_packages,
     )
 
 

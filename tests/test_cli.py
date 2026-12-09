@@ -2,6 +2,7 @@
 
 import json
 import os
+import platform
 import subprocess
 import sys
 import tomllib
@@ -68,6 +69,56 @@ def conan_calls(processes, command):
         for c in processes
         if isinstance(c, list) and c[1 : 1 + len(command)] == command
     ]
+
+
+@pytest.mark.req("SP-ASHIBA-038")
+@pytest.mark.parametrize("stage", ["recipes", "fetch", "install", "all"])
+def test_command_reports_install_graph_and_built_packages(
+    project, stage, monkeypatch, capsys
+):
+    """JSON reports the saved graph and full source-built references after install."""
+    folder = project / "dependency"
+    folder.mkdir()
+    (folder / "conanfile.py").write_text(
+        "from conan import ConanFile\nclass Package(ConanFile):\n"
+        "    name = 'dependency'\n    version = '1.0'\n"
+        "    package_type = 'application'\n"
+    )
+    environment = {**os.environ, "CONAN_HOME": str(project / "file-home")}
+    exported = subprocess.run(
+        [
+            "conan",
+            "export",
+            str(folder),
+            "--format=json",
+            "-cc",
+            f"core.cache:storage_path={project / 'file-packages'}",
+        ],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    reference = json.loads(exported.stdout)["reference"]
+    (project / "conan.lock").write_text(
+        json.dumps({"version": "0.5", "requires": [reference], "build_requires": []})
+    )
+    consumer = project / "conanfile.py"
+    consumer.write_text(consumer.read_text() + "    requires = 'dependency/1.0'\n")
+    monkeypatch.setenv("GH_TOKEN", "fixture-token-must-not-appear")
+    assert cli.main(["prepare", str(project), "--stage", stage]) == 0
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    if stage in ("install", "all"):
+        graph = project / "file-out" / "install-graph.json"
+        assert report["install_graph"] == str(graph)
+        nodes = json.loads(graph.read_text())["graph"]["nodes"].values()
+        (built,) = [node for node in nodes if node["name"] == "dependency"]
+        assert report["built_packages"] == [reference + ":" + built["package_id"]]
+    else:
+        assert report["install_graph"] is None
+        assert report["built_packages"] == []
+    assert "fixture-token-must-not-appear" not in captured.out + captured.err
 
 
 @pytest.mark.req("SP-ASHIBA-002")
@@ -439,12 +490,15 @@ def test_result_points_to_an_activation_script_that_applies_real_build_environme
 
 
 @pytest.mark.req("SP-ASHIBA-002")
+@pytest.mark.req("SP-ASHIBA-041")
 def test_windows_result_names_the_aggregate_batch_script(tmp_path):
-    """Windows users receive the aggregate conanbuild.bat including MSVC."""
+    """Windows users receive the build and run aggregate batch paths."""
     toolchain = tmp_path / "conan_toolchain.cmake"
     toolchain.touch()
     batch = tmp_path / "conanbuild.bat"
     batch.write_text("@echo off\n")
+    run_batch = tmp_path / "conanrun.bat"
+    run_batch.write_text("@echo off\n")
     result = PreparationResult(
         tmp_path,
         toolchain,
@@ -453,8 +507,80 @@ def test_windows_result_names_the_aggregate_batch_script(tmp_path):
         tmp_path / "packages",
     )
     report = cli._result_document(result)
-    assert report["activation"] == {"cmd": str(batch)}
+    assert report["activation"] == {"cmd": str(batch), "run_cmd": str(run_batch)}
     assert "must-not-serialize" not in json.dumps(report)
+
+
+@pytest.mark.req("SP-ASHIBA-041")
+@pytest.mark.parametrize("stage", ["recipes", "fetch", "all"])
+@pytest.mark.parametrize("run_scripts", [False, True])
+def test_command_reports_only_generated_build_and_run_activation_paths(
+    project, capsys, stage, run_scripts
+):
+    """Full preparation reports run scripts when enabled; earlier stages omit them."""
+    consumer = project / "conanfile.py"
+    consumer.write_text(
+        consumer.read_text()
+        + "    def generate(self):\n"
+        + f"        self.virtualrunenv = {run_scripts!r}\n"
+    )
+    assert cli.main(["prepare", str(project), "--stage", stage]) == 0
+    report = json.loads(capsys.readouterr().out)
+    activation = report["activation"]
+    if stage != "all":
+        assert activation == {}
+        return
+    directory = Path(report["toolchain"]).parent
+    assert activation["sh"] == str(directory / "conanbuild.sh")
+    if run_scripts:
+        assert activation["run_sh"] == str(directory / "conanrun.sh")
+        assert Path(activation["run_sh"]).is_file()
+    else:
+        assert not any(key.startswith("run_") for key in activation)
+        assert not (directory / "conanrun.sh").exists()
+
+
+@pytest.mark.req("SP-ASHIBA-040")
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.parametrize(
+    ("mode", "operation", "filename"),
+    [
+        ("offline", "install dependencies", "install-dependencies.log"),
+        ("development", "check build tool binaries", "check-build-tool-binaries.log"),
+    ],
+)
+def test_failed_resolution_records_the_missing_reference_and_reports_the_log(
+    project, mode, operation, filename, capsys
+):
+    """A real Conan failure leaves its missing reference in the reported log."""
+    reference = "unavailable-fixture/999.0"
+    consumer = project / "conanfile.py"
+    consumer.write_text(consumer.read_text() + f"    requires = {reference!r}\n")
+    (project / "conan.lock").write_text(
+        json.dumps({"version": "0.5", "requires": [reference + "#" + "0" * 32]})
+    )
+    if mode == "development":
+        index = project / "empty-index"
+        (index / "recipes").mkdir(parents=True)
+        subprocess.run(
+            ["conan", "remote", "add", "--force", "conancenter", str(index)],
+            env={**os.environ, "CONAN_HOME": str(project / "file-home")},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    assert (
+        cli.main(["prepare", str(project), "--stage", "install", "--mode", mode]) == 1
+    )
+    captured = capsys.readouterr()
+    log = project / "file-out" / "logs" / filename
+    assert operation in captured.err
+    assert str(log) in captured.err
+    assert "ashiba prepare" in captured.err
+    assert not captured.out
+    diagnostic = log.read_text(encoding="utf-8")
+    assert "ERROR" in diagnostic and reference in diagnostic
+    assert not list((project / "file-out").rglob("conan_toolchain.cmake"))
 
 
 @pytest.mark.req("SP-ASHIBA-012")
@@ -521,3 +647,53 @@ def test_installed_command_entry_point_and_module_exit_codes(project):
     assert "read settings" in result.stderr
     assert "Next:" in result.stderr
     assert "Traceback" not in result.stderr
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.parametrize(
+    "python_project", [True, False], ids=["pyproject", "standalone"]
+)
+@pytest.mark.parametrize(
+    "purpose", [None, "wheel", "test"], ids=["default-cpp", "wheel", "test"]
+)
+def test_command_selects_the_platform_row_for_each_purpose(
+    project, monkeypatch, processes, capsys, python_project, purpose
+):
+    """Default C++ and explicit wheel/test purposes install with their own profiles."""
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+    config = project / "ashiba.toml"
+    contents = config.read_text()
+    prefix = "tool.ashiba." if python_project else ""
+    if python_project:
+        config.unlink()
+        config = project / "pyproject.toml"
+        contents = (
+            '[build-system]\nrequires = ["conan==2.34.0"]\n[tool.ashiba]\n'
+            + contents.replace('conan-version = "2.34.0"\n', "")
+        )
+    contents += f"[{prefix}platforms.linux-x86_64]\n"
+    for name in ("cpp", "wheel", "test"):
+        for role in ("host", "build"):
+            (project / f"{name}-{role}").write_bytes(
+                (project / f"file-{role}").read_bytes()
+            )
+        contents += (
+            f"[{prefix}purposes.{name}.platforms.linux-x86_64]\n"
+            f'host-profile = "./{name}-host"\nbuild-profile = "./{name}-build"\n'
+            f'output = "{name}-out"\nstage = "install"\n'
+        )
+    config.write_text(contents)
+    arguments = ["prepare", str(project)]
+    if purpose:
+        arguments += ["--purpose", purpose]
+    assert cli.main(arguments) == 0
+    selected = purpose or "cpp"
+    assert json.loads(capsys.readouterr().out)["output"] == str(
+        project / f"{selected}-out"
+    )
+    (install,) = conan_calls(processes, ["install"])
+    for role in ("host", "build"):
+        assert install[install.index(f"--profile:{role}") + 1] == str(
+            project / f"{selected}-{role}"
+        )

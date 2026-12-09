@@ -49,6 +49,7 @@ def _execute(
     *,
     check: bool = True,
     timeout: int | None = 300,
+    failure_log: Path | None = None,
     **run_options,
 ) -> subprocess.CompletedProcess:
     try:
@@ -68,7 +69,24 @@ def _execute(
             operation, "external command could not complete", next_action
         ) from None
     if check and result.returncode:
-        # Command output may contain authentication tokens, including error bodies.
+        if failure_log is not None:
+            try:
+                failure_log.parent.mkdir(parents=True, exist_ok=True)
+                failure_log.write_text(
+                    result.stdout + "\n" + result.stderr, encoding="utf-8"
+                )
+            except OSError:
+                raise AshibaError(
+                    operation,
+                    f"external command failed; cannot write log {failure_log}",
+                    f"make the log directory writable, then {next_action}",
+                ) from None
+            raise AshibaError(
+                operation,
+                f"external command failed; Conan output is in {failure_log}",
+                f"read the Conan log, then {next_action}",
+            )
+        # Authentication output, including error bodies, must remain private.
         raise AshibaError(operation, "external command failed", next_action)
     return result
 
@@ -89,22 +107,34 @@ def _json_result(result, operation: str, action: str):
 
 
 def build_environment(
-    output: Path | None, *, environ: Mapping[str, str] | None = None
+    output: Path | None,
+    *,
+    kind: str = "build",
+    environ: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Activate Conan's entire build environment in a child without changing the caller.
+    """Activate a Conan environment in a child without changing the caller.
 
     With no output, return only the safe base environment for a supplied toolchain.
-    Windows activates the aggregate batch script, which includes MSVC exactly once.
+    Windows uses the aggregate batch script, including MSVC once for builds.
     """
+    if kind not in ("build", "run"):
+        raise AshibaError(
+            "select Conan environment",
+            "unsupported environment kind",
+            'set kind to "build" or "run"',
+        )
     environment = _dependency_environment(os.environ if environ is None else environ)
     if output is None:
         return environment
     dump = "import json, os; print(json.dumps(dict(os.environ)))"
-    operation = "read build environment"
-    action = "check Conan's generated conanbuild script, then run ashiba prepare again"
+    operation = f"read {kind} environment"
+    action = (
+        f"check Conan's generated conan{kind} script, then regenerate the directory "
+        "with conan install or ashiba prepare"
+    )
     if _WINDOWS:
         command = (
-            f'call "{output / "conanbuild.bat"}" >nul && '
+            f'call "{output / f"conan{kind}.bat"}" >nul && '
             + subprocess.list2cmdline([sys.executable, "-c", dump])
         )
         result = _execute(
@@ -116,7 +146,7 @@ def build_environment(
             executable=environment.get("COMSPEC", "cmd.exe"),
         )
     else:
-        activate = f". {shlex.quote(str(output / 'conanbuild.sh'))} >/dev/null"
+        activate = f". {shlex.quote(str(output / f'conan{kind}.sh'))} >/dev/null"
         result = _execute(
             [
                 "/bin/sh",
@@ -151,6 +181,7 @@ class Conan:
 
     executable: str
     environment: Mapping[str, str]
+    _output: Path
 
     def restore_binaries(
         self,
@@ -418,6 +449,7 @@ class Conan:
             self.environment,
             operation,
             action,
+            failure_log=self._output / "logs" / "check-build-tool-binaries.log",
         )
         try:
             nodes = _json_result(result, operation, action)["graph"]["nodes"].values()
@@ -438,8 +470,10 @@ class Conan:
                 action,
             )
 
-    def install(self, graph: tuple[str, ...], output: Path, *, offline: bool) -> Path:
-        """Install exactly one locked graph and return its generators directory."""
+    def install(
+        self, graph: tuple[str, ...], output: Path, *, offline: bool
+    ) -> tuple[Path, Path, tuple[str, ...]]:
+        """Return generators, the recorded graph and source-built package references."""
         operation = "install dependencies"
         action = (
             "prepare the cache with ashiba prepare --stage all, then retry the build"
@@ -463,18 +497,36 @@ class Conan:
             operation,
             action,
             timeout=None,
+            failure_log=output / "logs" / "install-dependencies.log",
         )
         try:
-            folder = _json_result(result, operation, action)["graph"]["nodes"]["0"][
-                "generators_folder"
-            ]
+            nodes = _json_result(result, operation, action)["graph"]["nodes"]
+            folder = nodes["0"]["generators_folder"]
             if not isinstance(folder, str) or not folder:
                 raise ValueError
-            return Path(folder)
-        except (KeyError, TypeError, ValueError):
+            built_packages = tuple(
+                sorted(
+                    {
+                        f"{node['ref']}:{node['package_id']}"
+                        for node in nodes.values()
+                        if node.get("binary") == "Build"
+                    }
+                )
+            )
+        except (KeyError, TypeError, ValueError, AttributeError):
             raise AshibaError(
-                operation, "Conan returned no generators directory", action
+                operation, "Conan returned an incomplete install graph", action
             ) from None
+        graph_path = output / "install-graph.json"
+        try:
+            graph_path.write_text(result.stdout, encoding="utf-8", newline="")
+        except OSError:
+            raise AshibaError(
+                "record install graph",
+                "cannot write install-graph.json",
+                "make the preparation output directory writable, then retry",
+            ) from None
+        return Path(folder), graph_path, built_packages
 
     def recipe_cached(self, reference: str) -> bool:
         """Check the local cache for an exact recipe revision without remotes."""
@@ -573,6 +625,7 @@ class Conan:
             self.environment,
             "export recipe",
             action,
+            failure_log=self._output / "logs" / "export-recipe.log",
         )
         try:
             exported = json.loads(result.stdout)["reference"]
@@ -702,4 +755,4 @@ def checked_conan(
             f"Conan CLI does not match pinned version {version}",
             action,
         )
-    return Conan(executable, MappingProxyType(environment))
+    return Conan(executable, MappingProxyType(environment), output.resolve())
