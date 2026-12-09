@@ -1,6 +1,8 @@
 """Read consumer inputs through the settings module's public interface."""
 
+import errno
 import json
+import os
 import platform
 import subprocess
 import sys
@@ -32,6 +34,38 @@ output = "out"
         config = root / "ashiba.toml"
         config.write_text('conan-version = "2.15.1"\n' + common + extra)
     return config
+
+
+PATH_SETTINGS = [
+    "consumer",
+    "lockfile",
+    "host-profile",
+    "build-profile",
+    "output",
+    "recipes",
+    "binaries",
+    "recipes.location",
+]
+
+
+def declare_path(config, key, value):
+    """Declare value for the path setting key; return the overrides it needs."""
+    if key in ("host-profile", "build-profile"):
+        value = "./" + value
+    if key == "recipes.location":
+        extra = f'recipes = {{location = {json.dumps(value)}, sha256 = "{"a" * 64}"}}\n'
+        config.write_text(config.read_text() + extra)
+    elif key in ("recipes", "binaries"):
+        config.write_text(config.read_text() + f"{key} = {json.dumps(value)}\n")
+    else:
+        config.write_text(
+            "\n".join(
+                f"{key} = {json.dumps(value)}" if line.startswith(f"{key} =") else line
+                for line in config.read_text().splitlines()
+            )
+            + "\n"
+        )
+    return {"output": value} if key == "output" else None
 
 
 @pytest.mark.req("SP-ASHIBA-014")
@@ -641,48 +675,86 @@ def test_conan_pin_is_not_confused_with_a_different_distribution_name(tmp_path):
 
 @pytest.mark.req("SP-ASHIBA-014")
 @pytest.mark.req("SP-ASHIBA-012")
-@pytest.mark.parametrize(
-    "key",
-    [
-        "consumer",
-        "lockfile",
-        "host-profile",
-        "build-profile",
-        "output",
-        "recipes",
-        "binaries",
-        "recipes.location",
-    ],
-)
+@pytest.mark.req("SP-ASHIBA-019")
+@pytest.mark.parametrize("key", PATH_SETTINGS)
 @pytest.mark.parametrize(
     "value", ["bad\x00path", "x" * 256], ids=["null-byte", "long-component"]
 )
 def test_invalid_paths_identify_the_setting_and_how_to_correct_it(tmp_path, key, value):
     """Invalid path values report the operation, setting, and next action."""
     config = write_project(tmp_path)
-    if key in ("host-profile", "build-profile"):
-        value = "./" + value
-    if key == "recipes.location":
-        extra = f'recipes = {{location = {json.dumps(value)}, sha256 = "{"a" * 64}"}}\n'
-    elif key in ("recipes", "binaries"):
-        extra = f"{key} = {json.dumps(value)}\n"
-    else:
-        extra = ""
-        config.write_text(
-            "\n".join(
-                f"{key} = {json.dumps(value)}" if line.startswith(f"{key} =") else line
-                for line in config.read_text().splitlines()
-            )
-            + "\n"
-        )
-    if extra:
-        config.write_text(config.read_text() + extra)
-    overrides = {"output": value} if key == "output" else None
+    overrides = declare_path(config, key, value)
     with pytest.raises(SettingsError) as caught:
         load_settings(tmp_path, overrides=overrides, environ={})
     assert caught.value.operation == "read settings"
     assert key in caught.value.reason
     assert key in caught.value.next_action
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.req("SP-ASHIBA-019")
+@pytest.mark.parametrize("key", PATH_SETTINGS)
+def test_symlink_loops_identify_the_path_setting_and_how_to_correct_it(tmp_path, key):
+    """A path through a symlink loop names the setting and its corrective action."""
+    config = write_project(tmp_path)
+    loop = tmp_path / "loop"
+    try:
+        loop.symlink_to(loop.name)
+    except (OSError, NotImplementedError) as error:
+        pytest.skip(f"symbolic links unavailable: {error}")
+    overrides = declare_path(config, key, loop.name)
+    with pytest.raises(SettingsError) as caught:
+        load_settings(tmp_path, overrides=overrides, environ={})
+    assert caught.value.operation == "read settings"
+    assert key in caught.value.reason
+    assert key in caught.value.next_action
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.req("SP-ASHIBA-019")
+@pytest.mark.parametrize("key", PATH_SETTINGS)
+def test_paths_the_system_cannot_inspect_identify_the_setting(
+    tmp_path, monkeypatch, key
+):
+    """A path whose status the OS cannot report names the setting to correct.
+
+    Python 3.12 treats EBADF from stat as a missing path and Python 3.14 treats
+    every stat error that way, so the result must not depend on pathlib.
+    """
+    config = write_project(tmp_path)
+    overrides = declare_path(config, key, "uninspectable")
+    target = os.fspath(tmp_path.resolve() / "uninspectable")
+    real_stat = os.stat
+
+    def stat(path, *args, **kwargs):
+        if isinstance(path, (str, os.PathLike)) and os.fspath(path) == target:
+            raise OSError(errno.EBADF, os.strerror(errno.EBADF), target)
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat)
+    with pytest.raises(SettingsError) as caught:
+        load_settings(tmp_path, overrides=overrides, environ={})
+    assert caught.value.operation == "read settings"
+    assert key in caught.value.reason
+    assert key in caught.value.next_action
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-012")
+def test_required_path_below_a_regular_file_is_reported_as_absent(tmp_path):
+    """A required path below a regular file is reported as absent at its location."""
+    config = write_project(tmp_path)
+    declare_path(config, "consumer", "conanfile.py/consumer.py")
+    with pytest.raises(SettingsError) as caught:
+        load_settings(tmp_path, environ={})
+    assert caught.value.operation == "read settings"
+    assert "consumer" in caught.value.reason
+    assert (
+        str(tmp_path.resolve() / "conanfile.py" / "consumer.py") in caught.value.reason
+    )
+    assert caught.value.next_action
 
 
 @pytest.mark.req("SP-ASHIBA-014")
@@ -694,6 +766,7 @@ def test_output_cannot_be_created_below_an_existing_file(tmp_path):
         load_settings(tmp_path, overrides={"output": "conanfile.py/out"}, environ={})
     assert caught.value.operation == "read settings"
     assert "output" in caught.value.reason
+    assert str(tmp_path.resolve() / "conanfile.py") in caught.value.reason
     assert "output" in caught.value.next_action
 
 
@@ -1028,6 +1101,35 @@ def test_empty_platform_row_inherits_and_unselected_purpose_is_ignored(
 @pytest.mark.req("SP-ASHIBA-014")
 @pytest.mark.req("SP-ASHIBA-019")
 @pytest.mark.parametrize(
+    ("system", "machine", "selected"),
+    [
+        ("linux", "x86_64", "linux-x86_64"),
+        ("linux", "AMD64", "linux-x86_64"),
+        ("win32", "AMD64", "windows-x86_64"),
+        ("win32", "x86_64", "windows-x86_64"),
+        ("darwin", "arm64", "macos-aarch64"),
+        ("darwin", "aarch64", "macos-aarch64"),
+    ],
+)
+def test_each_supported_host_selects_its_own_row_from_either_cpu_spelling(
+    tmp_path, monkeypatch, system, machine, selected
+):
+    """A project with rows for every supported platform loads the running host's row."""
+    monkeypatch.setattr(sys, "platform", system)
+    monkeypatch.setattr(platform, "machine", lambda: machine)
+    write_project(
+        tmp_path,
+        extra="".join(
+            f'[tool.ashiba.platforms.{name}]\nhost-profile = "{name}-host"\n'
+            for name in ("linux-x86_64", "windows-x86_64", "macos-aarch64")
+        ),
+    )
+    assert load_settings(tmp_path, environ={}).host_profile == f"{selected}-host"
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-019")
+@pytest.mark.parametrize(
     ("system", "machine"),
     [("darwin", "x86_64"), ("linux", "aarch64"), ("win32", "ARM64")],
 )
@@ -1048,8 +1150,8 @@ def test_platform_tables_reject_unsupported_hosts_but_legacy_settings_still_load
         assert system in caught.value.reason
         assert machine in caught.value.reason
         assert "unsupported" in caught.value.reason
-        assert "linux-x86_64" in caught.value.next_action
-        assert "windows-x86_64" in caught.value.next_action
+        for name in ("linux-x86_64", "windows-x86_64", "macos-aarch64"):
+            assert name in caught.value.next_action
 
 
 @pytest.mark.req("SP-ASHIBA-014")

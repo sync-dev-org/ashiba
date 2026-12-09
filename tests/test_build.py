@@ -1,10 +1,12 @@
 """Consumer wrappers prepare native dependencies once before the wheel backend."""
 
+import email
 import hashlib
 import importlib.util
 import json
 import os
 import platform
+import re
 import shlex
 import shutil
 import subprocess
@@ -36,8 +38,7 @@ def project(tmp_path, monkeypatch):
     root = tmp_path / "project"
     root.mkdir()
     (root / "pyproject.toml").write_text(
-        '[build-system]\nrequires = ["scikit-build-core>=1.1,<2", '
-        '"conan==2.34.0"]\nbuild-backend = "backend"\n'
+        '[build-system]\nrequires = ["conan==2.34.0"]\nbuild-backend = "backend"\n'
         'backend-path = ["_build"]\n'
         '[project]\nname = "tiny-consumer"\nversion = "1.0"\n'
         "[tool.scikit-build]\nwheel.packages = []\nsdist.include = "
@@ -279,7 +280,9 @@ def test_native_build_uses_one_install_and_restores_environment(
         assert any(n.endswith("/METADATA") for n in wheel.namelist())
         assert any(n.endswith("/WHEEL") for n in wheel.namelist())
         if hook == "build_wheel":
-            assert any(n.endswith(".so") for n in wheel.namelist())
+            # The fixture's shared library uses the running host's suffix.
+            suffix = ".dylib" if sys.platform == "darwin" else ".so"
+            assert any(n.endswith(suffix) for n in wheel.namelist())
     assert_environment_restored(previous)
     assert not (native_project / "CMakeUserPresets.json").exists()
 
@@ -810,8 +813,9 @@ else:
 @pytest.mark.req("SP-ASHIBA-005")
 @pytest.mark.req("SP-ASHIBA-039")
 def test_preparation_only_wrapper_imports_without_scikit_build_core(tmp_path):
-    """Import needs no optional backend; a hook explains the missing requirement."""
+    """Import needs no wheel backend; a hook names ashiba's dependency, not a range."""
     script = """import importlib.abc
+import re
 import sys
 class Block(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
@@ -826,13 +830,45 @@ assert callable(conan_environment)
 try:
     Backend().get_requires_for_build_wheel()
 except AshibaError as error:
-    assert "[build-system]" in error.next_action
-    assert "requires" in error.next_action
     assert "scikit-build-core" in error.next_action
+    assert "ashiba" in error.next_action
+    assert "dependencies" in error.next_action
+    # The version range lives only in ashiba's distribution metadata.
+    assert not re.search(r"[0-9]", error.next_action), error.next_action
 else:
     raise AssertionError("missing backend must fail")
 """
-    subprocess.run([sys.executable, "-c", script], check=True, capture_output=True)
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.req("SP-ASHIBA-004")
+@pytest.mark.req("SP-ASHIBA-047")
+def test_wheel_metadata_limits_scikit_build_core_to_the_tested_minor(tmp_path):
+    """ashiba's wheel brings only the scikit-build-core minor ashiba is tested with."""
+    root = Path(__file__).resolve().parents[1]
+    uv = os.environ.get("UV") or shutil.which("uv")
+    assert uv, "the development environment is created with uv"
+    # uv sync builds ashiba with the same backend, so the uv cache already holds
+    # it; --offline keeps this build off the network.
+    result = subprocess.run(
+        [uv, "build", "--wheel", "--offline", "--out-dir", str(tmp_path), str(root)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    (wheel,) = tmp_path.glob("ashiba-*.whl")
+    with zipfile.ZipFile(wheel) as archive:
+        (member,) = (n for n in archive.namelist() if n.endswith(".dist-info/METADATA"))
+        metadata = email.message_from_bytes(archive.read(member))
+    requirements = {}
+    for requirement in metadata.get_all("Requires-Dist", []):
+        name, specifier = re.fullmatch(r"([\w.-]+)(.*)", requirement).groups()
+        requirements[name] = sorted(specifier.split(","))
+    assert requirements.get("scikit-build-core") == ["<1.2", ">=1.1"]
 
 
 @pytest.mark.req("SP-ASHIBA-011")

@@ -6,7 +6,8 @@ locked recipes, restores dependency binaries, runs `conan install`, and applies
 the generated build environment, including MSVC on Windows. C++ repositories
 without a Python package use the same preparation through `ashiba prepare`.
 
-ashiba supports Python 3.12 or later on Linux x86_64 and Windows x86_64.
+ashiba supports Python 3.12 or later on Linux x86_64, Windows x86_64, and
+macOS arm64.
 It is distributed under the [MIT license](https://github.com/sync-dev-org/ashiba/blob/main/LICENSE).
 
 ## Use a Python build wrapper
@@ -16,7 +17,7 @@ requirements and put the wrapper on `backend-path`:
 
 ```toml
 [build-system]
-requires = ["ashiba==0.6.1", "conan==2.34.0", "scikit-build-core>=1.1,<2"]
+requires = ["ashiba==0.7.0", "conan==2.34.0"]
 build-backend = "backend"
 backend-path = ["_build"]
 
@@ -55,6 +56,15 @@ It does not install Conan as its own dependency. Requirement hooks do not fetch
 or install native dependencies or add the Python CMake and Ninja packages.
 Each wheel or editable build prepares the native dependencies once before
 calling scikit-build-core.
+
+ashiba declares the scikit-build-core minor versions it is tested with as its
+own dependency, so the build environment installs a compatible scikit-build-core
+without a separate build requirement. If `[tool.scikit-build]` sets
+`minimum-version = "build-system.requires"`, keep scikit-build-core with a lower
+bound in `[build-system] requires`; scikit-build-core reads the minimum version
+from that requirement. ashiba 0.6.1 and earlier do not declare this dependency:
+projects that pin one of them should upgrade ashiba or add the upper bound
+`<1.2` to their own scikit-build-core requirement.
 
 `prepare_metadata_for_build_wheel(metadata_directory, config_settings=None)`
 and `prepare_metadata_for_build_editable(...)` return the name of a `.dist-info`
@@ -273,10 +283,13 @@ subprocess.run(
 MSVC on Windows; run activation supplies runtime dependencies such as DLL paths.
 Use Conan's `VirtualRunEnv` generator when runtime dependencies need activation.
 `environ=None` uses the current process environment as the base; `environ={}`
-starts without inherited variables. The returned mapping excludes GitHub tokens
-and variables pointing to the consumer's Git repository. The function leaves
-the caller's environment unchanged, including on failure. An unsupported kind
-or missing selected script raises `AshibaError` with the operation and next action.
+starts without inherited variables. On macOS, system integrity protection
+removes the caller's `DYLD_*` variables when ashiba starts `/bin/sh` to apply
+the script, so the caller's `DYLD_*` values do not follow the values Conan sets.
+The returned mapping excludes GitHub tokens and variables pointing to the
+consumer's Git repository. The function leaves the caller's environment
+unchanged, including on failure. An unsupported kind or missing selected script
+raises `AshibaError` with the operation and next action.
 
 ### Extract recipes for product-specific work
 
@@ -357,7 +370,7 @@ cache directories are created during preparation, not while reading settings.
 | `remotes` | Nonempty list of distinct Conan remote names; default `["conancenter"]`. Online modes require Conan's name matching to select exactly the declared names before resolving the graph. Offline mode ignores the list. |
 | `conan-version` | Exact `X.Y.Z`, required only in `ashiba.toml`. Python projects use one `conan==X.Y.Z` in `[build-system].requires` instead. |
 | `purposes` | Tables named `wheel`, `cpp`, and `test` that override settings for that purpose. |
-| `platforms` | Tables named `linux-x86_64` and `windows-x86_64` that override settings for the running platform. Allowed at the base and inside each purpose table. |
+| `platforms` | Tables named `linux-x86_64`, `windows-x86_64`, and `macos-aarch64` that override settings for the running platform. Allowed at the base and inside each purpose table. |
 
 When `build-profile` is absent from all inputs, ashiba uses the host profile
 selected after applying argument, environment, purpose, and platform precedence.
@@ -382,9 +395,13 @@ In `ashiba.toml`, the corresponding table is `[purposes.test]`.
 
 Platform selection uses `sys.platform` and `platform.machine()` in the shared
 settings reader. Linux x86_64 selects `linux-x86_64`; Windows `win32` with
-`AMD64` selects `windows-x86_64`. Both `x86_64` and `AMD64` CPU spellings are
-accepted without regard to case. For example, add these tables to a Python
-project's base configuration:
+`AMD64` selects `windows-x86_64`; macOS `darwin` with `arm64` selects
+`macos-aarch64`. The CPU part of a table name is `x86_64` or `aarch64`. The
+machine spellings `x86_64` and `AMD64` select `x86_64`, and `arm64` and
+`aarch64` select `aarch64`, without regard to case. As with Windows `AMD64`,
+macOS reports `arm64` and uses it in wheel tags, while its table name uses
+`aarch64`. For example, add these tables to a Python project's base
+configuration:
 
 ```toml
 [tool.ashiba.platforms.linux-x86_64]
@@ -598,7 +615,7 @@ their public sources. Check `restore.json` from `fetch` and
 Install the tools for a standalone C++ project, then prepare its `ashiba.toml`:
 
 ```sh
-uv tool install ashiba==0.6.1
+uv tool install ashiba==0.7.0
 uv tool install conan==2.34.0
 ashiba prepare . --purpose cpp --stage all
 ```
@@ -660,8 +677,8 @@ On Windows, ashiba puts the directory of the Python running it first on the
 such as those using ConanCenter's Meson package, therefore work from a cmd
 whose `PATH` has no `python`. ashiba still selects the Conan CLI from the caller's
 `PATH`. The caller's environment, the environment returned by preparation, and
-the generated activation scripts do not gain this entry. Linux keeps the
-caller's `PATH` for Conan.
+the generated activation scripts do not gain this entry. Linux and macOS keep
+the caller's `PATH` for Conan.
 
 On success, the command prints JSON with `output`, `toolchain`, `conan_home`,
 `package_storage`, `restore_report`, `install_graph`, `built_packages`, and
@@ -699,11 +716,12 @@ can return:
 }
 ```
 
-Source the returned build script on Linux or `call` it in Windows cmd, then
-invoke CMake in that shell using the returned toolchain path. Apply the run
-script in the shell used to execute tests or consumers. Exit codes are `0` for
-success, `1` for a settings or preparation failure, and `2` for invalid command
-arguments. Errors describe the failed operation and the next action.
+Source the returned build script in a POSIX shell on Linux or macOS, or `call`
+it in Windows cmd, then invoke CMake in that shell using the returned toolchain
+path. Apply the run script in the shell used to execute tests or consumers.
+Exit codes are `0` for success, `1` for a settings or preparation failure, and
+`2` for invalid command arguments. Errors describe the failed operation and the
+next action.
 
 When `conan install`, `conan graph info`, or `conan export` fails, preparation
 records Conan's standard output and standard error as UTF-8 under the selected
@@ -765,10 +783,11 @@ generate_stubs(
 
 Install the locked development environment with
 `uv sync --locked --python /usr/bin/python3.12` on Linux, or select a Python
-3.12+ interpreter with `--python` on Windows. Tests use real Conan commands
-with temporary caches, local fixtures, and isolated configuration. They do not
-need credentials, private repositories, or network access. The native build
-fixtures require a C++ compiler, CMake, and Ninja on the test host.
+3.12+ interpreter with `--python` on Windows and macOS. Tests use real Conan
+commands with temporary caches, local fixtures, and isolated configuration.
+They do not need credentials, private repositories, or network access. The
+native build fixtures require a C++ compiler on the test host; the development
+environment provides CMake and Ninja.
 
 ```sh
 uv run pytest

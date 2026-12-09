@@ -22,7 +22,15 @@ __all__ = [
 ]
 
 _RECIPE_DIRECTORY = "ashiba-recipes"
-_PLATFORMS = ("linux-x86_64", "windows-x86_64")
+_PLATFORMS = ("linux-x86_64", "windows-x86_64", "macos-aarch64")
+_SYSTEMS = {"linux": "linux", "win32": "windows", "darwin": "macos"}
+# platform.machine() spellings, compared in lower case, to platform name CPUs.
+_CPUS = {
+    "x86_64": "x86_64",
+    "amd64": "x86_64",
+    "arm64": "aarch64",
+    "aarch64": "aarch64",
+}
 
 _CHOICES = {
     "mode": ("development", "offline", "release"),
@@ -209,9 +217,9 @@ def _project_values(file: Path, document: dict, purpose: str) -> dict:
 
 def _current_platform() -> str:
     machine = platform.machine()
-    if sys.platform in ("linux", "win32") and machine.lower() in ("x86_64", "amd64"):
-        system = "linux" if sys.platform == "linux" else "windows"
-        return f"{system}-x86_64"
+    name = f"{_SYSTEMS.get(sys.platform)}-{_CPUS.get(machine.lower())}"
+    if name in _PLATFORMS:
+        return name
     _fail(
         f"unsupported platform for platform settings: {sys.platform}/{machine}",
         f"use a supported platform: {', '.join(_PLATFORMS)}",
@@ -375,6 +383,16 @@ def _conan_version(document: dict, values: dict, is_python: bool) -> str:
     return pin[1]
 
 
+def _exists(path: Path) -> bool:
+    # Path.exists() hides stat errors differently across Python versions; only a
+    # missing entry or a non-directory component means the path is absent.
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
 def _path(
     value: str,
     root: Path,
@@ -388,26 +406,26 @@ def _path(
         resolved = (root / relative).resolve()
         # sdist places adjacent source trees inside the Python project. Prefer the
         # declared checkout path, then remove its leading parent components.
-        if required and not resolved.exists() and relative.parts[:1] == ("..",):
+        if required and not _exists(resolved) and relative.parts[:1] == ("..",):
             parts = list(relative.parts)
             while parts and parts[0] == "..":
                 parts.pop(0)
             bundled = root.joinpath(*parts).resolve()
-            if bundled.exists():
+            if _exists(bundled):
                 resolved = bundled
-        if required and not resolved.exists():
+        if required and not _exists(resolved):
             _fail(
                 f"{key} path does not exist: {resolved}",
                 "provide the file at the declared path",
             )
-        if resolved.exists() and (
+        if _exists(resolved) and (
             (kind == "file" and not resolved.is_file())
             or (kind == "directory" and not resolved.is_dir())
         ):
             _fail(f"{key} must refer to a {kind}: {resolved}")
-        if kind == "directory" and not resolved.exists():
+        if kind == "directory" and not _exists(resolved):
             parent = resolved.parent
-            while not parent.exists() and parent != parent.parent:
+            while not _exists(parent) and parent != parent.parent:
                 parent = parent.parent
             if not parent.is_dir():
                 _fail(
@@ -415,7 +433,7 @@ def _path(
                     f"set {key} to a path below an existing directory",
                 )
         return resolved
-    except (ValueError, OSError) as error:
+    except (ValueError, OSError, RuntimeError) as error:
         raise SettingsError(
             "read settings",
             f"cannot resolve or inspect {key} path",

@@ -884,6 +884,51 @@ def test_build_environment_activates_all_conan_variables_without_changing_parent
     assert "FIXTURE_UNRELATED_CONAN_VALUE" not in os.environ
 
 
+@pytest.mark.req("SP-ASHIBA-039")
+def test_run_environment_keeps_library_paths_set_by_conans_run_script(
+    tmp_path, environment, run_conan
+):
+    """Library search paths that Conan's run script prepends reach the result."""
+    conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
+    libraries = tmp_path / "runtime" / "lib"
+    libraries.mkdir(parents=True)
+    variables = ("DYLD_LIBRARY_PATH", "LD_LIBRARY_PATH")
+    consumer = tmp_path / "consumer"
+    consumer.mkdir()
+    (consumer / "conanfile.py").write_text(
+        "from conan import ConanFile\nclass Consumer(ConanFile):\n"
+        "    settings = 'os', 'arch', 'build_type'\n"
+        "    generators = 'VirtualRunEnv'\n"
+    )
+    profile = tmp_path / "profile"
+    profile.write_text(
+        "[settings]\nos=Linux\narch=x86_64\nbuild_type=Release\n[runenv]\n"
+        + "".join(f"{name}=+(path){libraries}\n" for name in variables)
+    )
+    generators = tmp_path / "generators"
+    run_conan(
+        [
+            conan.executable,
+            "install",
+            str(consumer),
+            "--profile:host",
+            str(profile),
+            "--profile:build",
+            str(profile),
+            "--output-folder",
+            str(generators),
+            "--no-remote",
+        ],
+        env=dict(conan.environment),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    result = gateway.build_environment(generators, kind="run", environ=environment)
+    for name in variables:
+        assert result[name].split(os.pathsep)[0] == str(libraries)
+
+
 @pytest.mark.req("SP-ASHIBA-011")
 def test_windows_environment_uses_the_aggregate_batch_script_once(
     tmp_path, environment, monkeypatch

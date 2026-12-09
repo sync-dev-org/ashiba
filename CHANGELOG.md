@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.7.0
+
+Support for macOS arm64, a change to the scikit-build-core versions that build
+environments install, and bug fixes. There are no breaking changes or
+migrations.
+
+- Support macOS arm64. `platforms` tables accept `macos-aarch64`, which a
+  `darwin` host reporting `arm64` selects. Platform selection reads the CPU
+  spellings `x86_64` and `AMD64` as `x86_64`, and `arm64` and `aarch64` as
+  `aarch64`, so existing `linux-x86_64` and `windows-x86_64` rows are selected
+  as before. macOS on x86_64, and Linux and Windows on ARM, still stop loading
+  settings that declare platform tables.
+- Declare scikit-build-core as a dependency of ashiba, limited to the 1.1 minor
+  versions that ashiba is tested with. The build and metadata hooks use
+  scikit-build-core internals that can change between minor versions, so a
+  build environment that installs a pinned ashiba no longer selects a later,
+  untested scikit-build-core. Projects no longer need their own scikit-build-core
+  build requirement, except for a lower bound when `[tool.scikit-build]` sets
+  `minimum-version = "build-system.requires"`.
+- ashiba 0.6.1 and earlier do not declare this dependency. Projects that pin one
+  of them should upgrade ashiba or add the upper bound `<1.2` to their own
+  scikit-build-core requirement.
+- When scikit-build-core is missing from a build environment, the hooks ask to
+  install ashiba with its dependencies instead of naming a version range for
+  `[build-system] requires`.
+- When the file system cannot report whether a declared path exists, for
+  example because one of its names is too long, stop with an error that names
+  the path setting and asks to set it to a valid path, on every supported
+  Python version. On Python 3.14 such a path was previously reported as missing
+  without naming the setting to correct, and `output` was accepted. Paths that
+  do not exist and paths below a regular file are still treated as missing.
+- When a declared path goes through a symlink loop on Python 3.12, stop with
+  an error that names the path setting and asks to set it to a valid path,
+  as on later Python versions. The loop previously raised an unhandled
+  `RuntimeError` on Python 3.12.
+
 ## 0.6.1
 
 Bug fix. There are no breaking changes or migrations.

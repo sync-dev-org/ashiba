@@ -10,17 +10,18 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
-dependencies = []
+dependencies = ["scikit-build-core>=1.1,<1.2"]
 
 [project.scripts]
 ashiba = "ashiba.cli:main"
 
 [dependency-groups]
 dev = [
+    "cmake",
     "conan==2.34.0",
+    "ninja",
     "pytest",
     "ruff",
-    "scikit-build-core>=1.1,<2",
     "tach",
 ]
 

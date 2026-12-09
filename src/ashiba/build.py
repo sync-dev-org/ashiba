@@ -50,7 +50,8 @@ def _delegate():
         raise AshibaError(
             "load wheel backend",
             "scikit-build-core is not installed in the build environment",
-            "add scikit-build-core>=1.1,<2 to [build-system] requires",
+            "install ashiba with its dependencies, which include scikit-build-core,"
+            " in the build environment",
         ) from None
     return build
 
