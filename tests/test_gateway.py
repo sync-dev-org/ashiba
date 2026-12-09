@@ -251,6 +251,137 @@ def test_invalid_catalog_checksums_stop_before_fetching_the_importer(
     assert not calls
 
 
+DECLARED_CATALOG = "ab" * 32
+ACTUAL_CATALOG = "cd" * 32
+RESTORE_ACTION = (
+    "check binaries.repository, catalog-tag, catalog-sha256, tool-commit, "
+    "baseline and gh authentication; retry ashiba prepare"
+)
+
+
+def mismatch_line(expected=DECLARED_CATALOG, actual=ACTUAL_CATALOG):
+    """The line the pinned importer writes when the catalog digest differs."""
+    return (
+        "Binary cache restore failed: catalog SHA-256 mismatch: "
+        f"expected {expected}, actual {actual}"
+    )
+
+
+def failed_restoration(tmp_path, environment, monkeypatch, stderr, token):
+    """Run a fetched importer that writes the given stderr and exits with 1."""
+    output = tmp_path / "out"
+    conan = gateway.checked_conan(VERSION, output, environ=environment)
+    output.mkdir(exist_ok=True)
+    real_run = subprocess.run
+    script = (
+        f"import sys\nprint({token!r})\nsys.stderr.write({stderr!r})\nsys.exit(1)\n"
+    )
+
+    def run(command, **kwargs):
+        if command[:3] == ["gh", "auth", "token"]:
+            return subprocess.CompletedProcess(command, 0, token + "\n", "")
+        if command[:2] == ["gh", "api"]:
+            return subprocess.CompletedProcess(command, 0, script, "")
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(gateway.subprocess, "run", run)
+    with pytest.raises(AshibaError) as caught:
+        conan.restore_binaries(
+            (),
+            output,
+            repository="example/dependencies",
+            catalog_tag="binary-v1",
+            catalog_sha256=DECLARED_CATALOG,
+            tool_commit="a" * 40,
+            baseline=tmp_path / "baseline.json",
+            environ=environment,
+        )
+    return caught.value
+
+
+def assert_no_importer_text(error, tmp_path, capsys, private):
+    """Neither the error, the console nor any file keeps the private text."""
+    diagnostic = "".join(traceback.format_exception(error))
+    captured = capsys.readouterr()
+    for text in private:
+        assert text not in diagnostic
+        assert text not in captured.out + captured.err
+        assert all(
+            text.encode() not in path.read_bytes()
+            for path in tmp_path.rglob("*")
+            if path.is_file()
+        )
+    assert not (tmp_path / "out" / "logs").exists()
+
+
+@pytest.mark.req("SP-ASHIBA-036")
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.req("SP-ASHIBA-010")
+@pytest.mark.req("SP-ASHIBA-040")
+def test_catalog_checksum_mismatch_names_both_digests_and_the_settings_to_align(
+    tmp_path, environment, monkeypatch, capsys
+):
+    """A catalog digest mismatch names the declared and actual digests and the
+    settings to align, and shows nothing else the importer wrote."""
+    token = "fixture-only-catalog-token"
+    detail = "fixture-only-github-response-detail"
+    stderr = f"{detail} {token}\n{mismatch_line()}\n{token}\n"
+    error = failed_restoration(tmp_path, environment, monkeypatch, stderr, token)
+    assert error.operation == "restore dependency binaries"
+    assert "catalog SHA-256" in error.reason
+    assert "binaries.catalog-sha256" in error.reason
+    assert f"declared {DECLARED_CATALOG}" in error.reason
+    assert f"actual {ACTUAL_CATALOG}" in error.reason
+    assert "binaries.catalog-tag" in error.next_action
+    assert "binaries.catalog-sha256" in error.next_action
+    # Only ashiba's own sentence carries the two digests; the importer's
+    # sentence is neither repeated nor logged.
+    shown = str(error).replace(DECLARED_CATALOG, "").replace(ACTUAL_CATALOG, "")
+    assert "Binary cache" not in shown
+    assert "mismatch: expected" not in shown
+    assert_no_importer_text(error, tmp_path, capsys, (token, detail))
+
+
+@pytest.mark.req("SP-ASHIBA-010")
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        mismatch_line(expected="ab" * 31 + "a") + "\n",
+        mismatch_line(actual="g" * 64) + "\n",
+        mismatch_line() + " (retry later)\n",
+        "GitHub GET failed: " + mismatch_line() + "\n",
+        "Binary cache restore failed: catalog SHA-256 mismatch\n",
+        "Binary cache restore failed: catalog size mismatch\n",
+        "",
+    ],
+    ids=[
+        "short-digest",
+        "non-hex-digest",
+        "trailing-text",
+        "leading-text",
+        "no-digests",
+        "other-failure",
+        "no-stderr",
+    ],
+)
+def test_other_importer_failures_keep_the_generic_private_error(
+    tmp_path, environment, monkeypatch, capsys, stderr
+):
+    """Failures that are not an exact catalog digest mismatch keep the generic
+    error and show none of the importer's text."""
+    token = "fixture-only-other-failure-token"
+    error = failed_restoration(
+        tmp_path, environment, monkeypatch, f"{token}\n{stderr}", token
+    )
+    assert (error.operation, error.reason, error.next_action) == (
+        "restore dependency binaries",
+        "external command failed",
+        RESTORE_ACTION,
+    )
+    assert_no_importer_text(error, tmp_path, capsys, (token, ACTUAL_CATALOG))
+
+
 @pytest.mark.req("SP-ASHIBA-007")
 @pytest.mark.parametrize("missing", [False, True], ids=["wrong-version", "missing-cli"])
 def test_unavailable_cli_shows_the_pinned_install_command_before_fetching(

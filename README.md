@@ -16,7 +16,7 @@ requirements and put the wrapper on `backend-path`:
 
 ```toml
 [build-system]
-requires = ["ashiba==0.6.0", "conan==2.34.0", "scikit-build-core>=1.1,<2"]
+requires = ["ashiba==0.6.1", "conan==2.34.0", "scikit-build-core>=1.1,<2"]
 build-backend = "backend"
 backend-path = ["_build"]
 
@@ -480,7 +480,17 @@ An external file contains the four keys directly, without a table header.
 Replace the example digest with the SHA-256 of your catalog. The pinned tool
 verifies the catalog against this digest before restoring any binaries. A missing
 or malformed digest is a settings error; a catalog mismatch stops preparation
-before `conan install` or CMake configuration.
+before `conan install` or CMake configuration. When the pinned tool reports the
+mismatch, the error says that the catalog SHA-256 differs from
+`binaries.catalog-sha256`, shows the declared and actual digests, and asks you to
+set `catalog-tag` and `catalog-sha256` to values of the same binary generation:
+
+```text
+restore dependency binaries: catalog SHA-256 differs from binaries.catalog-sha256 (declared <declared digest>, actual <actual digest>). Next: set binaries.catalog-tag and binaries.catalog-sha256 to values of the same binary generation, then retry ashiba prepare
+```
+
+The two digests are the only part of the tool's output that ashiba shows. Other
+restoration failures keep the tool's output private and list the inputs to check.
 
 The pinned tool supplies the `restore` command and a schema-1 report
 with `restored` and `misses` lists. Supply the accepted `baseline` file as well;
@@ -588,7 +598,7 @@ their public sources. Check `restore.json` from `fetch` and
 Install the tools for a standalone C++ project, then prepare its `ashiba.toml`:
 
 ```sh
-uv tool install ashiba==0.6.0
+uv tool install ashiba==0.6.1
 uv tool install conan==2.34.0
 ashiba prepare . --purpose cpp --stage all
 ```

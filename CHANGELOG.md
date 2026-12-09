@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.1
+
+Bug fix. There are no breaking changes or migrations.
+
+- When the pinned binary tool reports that the catalog SHA-256 differs from
+  `binaries.catalog-sha256`, name the mismatch in the error with the declared
+  and actual digests, and ask to set `binaries.catalog-tag` and
+  `binaries.catalog-sha256` to values of the same binary generation. The error
+  previously listed six inputs to check. The two digests are the only part of
+  the tool's output that ashiba shows; other restoration failures keep the
+  existing error and the tool's output stays private.
+
 ## 0.6.0
 
 New features, bug fixes, and changes to how a Conan home is configured. No

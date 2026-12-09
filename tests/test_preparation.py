@@ -1046,8 +1046,10 @@ def binary_job(native_project, tmp_path, monkeypatch, run_conan):
         "a = sys.argv\n"
         "expected = a[a.index('--catalog-sha256') + 1]\n"
         f"catalog = Path({str(catalog)!r})\n"
-        "if hashlib.sha256(catalog.read_bytes()).hexdigest() != expected:\n"
-        "    sys.exit('catalog SHA-256 mismatch')\n"
+        "actual = hashlib.sha256(catalog.read_bytes()).hexdigest()\n"
+        "if actual != expected:\n"
+        "    sys.exit('Binary cache restore failed: catalog SHA-256 mismatch: '\n"
+        "             f'expected {expected}, actual {actual}')\n"
         "assert 'GH_TOKEN' not in os.environ and 'GIT_WORK_TREE' not in os.environ\n"
         "home = a[a.index('--conan-home') + 1]\n"
         "assert os.environ['CONAN_HOME'] == home\n"
@@ -1595,12 +1597,17 @@ def test_binary_failures_stop_install_and_erase_credentials(
 @pytest.mark.req("SP-ASHIBA-036")
 @pytest.mark.req("SP-ASHIBA-012")
 def test_catalog_checksum_mismatch_stops_before_restoration_and_install(binary_job):
-    """A changed catalog stops cache restoration, install and toolchain creation."""
+    """A changed catalog stops cache restoration, install and toolchain creation,
+    and the error names the declared and actual catalog digests."""
     settings, env, state, _ = binary_job
     state["catalog"].write_text('{"schema": 1, "packages": ["changed"]}')
+    actual = hashlib.sha256(state["catalog"].read_bytes()).hexdigest()
     with pytest.raises(AshibaError) as caught:
         preparation.prepare(settings, environ=env)
     assert caught.value.operation == "restore dependency binaries"
+    assert f"declared {settings.binaries.catalog_sha256}" in caught.value.reason
+    assert f"actual {actual}" in caught.value.reason
+    assert "binaries.catalog-tag" in caught.value.next_action
     assert "catalog-sha256" in caught.value.next_action
     assert not state["restored"].exists()
     assert not any(c[1:2] == ["install"] for c in state["calls"])

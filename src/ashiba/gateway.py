@@ -39,6 +39,12 @@ _TOKEN_VARIABLES = {
     "GITHUB_ENTERPRISE_TOKEN",
 }
 _FETCH_ACTION = "check gh authentication, archive access and network, then retry"
+# The whole line the pinned importer writes when the declared catalog digest
+# differs. Only the two digests are taken from the importer's diagnostics.
+_CATALOG_MISMATCH = re.compile(
+    r"Binary cache restore failed: catalog SHA-256 mismatch: "
+    r"expected ([0-9a-fA-F]{64}), actual ([0-9a-fA-F]{64})"
+)
 
 
 def _execute(
@@ -178,6 +184,23 @@ def _requires_token(location: str) -> bool:
     return _GITHUB_ASSET.fullmatch(location) is not None
 
 
+def _restoration_failure(stderr: str, action: str) -> AshibaError:
+    """Name a catalog digest mismatch without repeating the importer's text."""
+    for line in stderr.splitlines():
+        mismatch = _CATALOG_MISMATCH.fullmatch(line)
+        if mismatch:
+            declared, actual = mismatch.groups()
+            return AshibaError(
+                "restore dependency binaries",
+                "catalog SHA-256 differs from binaries.catalog-sha256 "
+                f"(declared {declared}, actual {actual})",
+                "set binaries.catalog-tag and binaries.catalog-sha256 to values "
+                "of the same binary generation, then retry ashiba prepare",
+            )
+    # Other importer diagnostics may carry GitHub responses and stay private.
+    return AshibaError("restore dependency binaries", "external command failed", action)
+
+
 @dataclass(frozen=True)
 class Conan:
     """Operations on one checked CLI and its token-free process environment.
@@ -294,8 +317,11 @@ class Conan:
                     environment,
                     "restore dependency binaries",
                     action,
+                    check=False,
                     timeout=None,
                 )
+                if result.returncode:
+                    raise _restoration_failure(result.stderr, action)
                 if token in result.stdout:
                     raise AshibaError(
                         "restore dependency binaries",
