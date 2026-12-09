@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.1
+
+Bug fixes for Windows. There are no breaking changes or migrations.
+
+- On Windows, activate Conan's build and runtime environments when the supplied base environment has no `COMSPEC`, including an empty environment.
+- Preserve Unicode in recorded Conan output on Windows and when the caller selects another standard I/O encoding.
+
 ## 0.7.0
 
 Support for macOS arm64, a change to the scikit-build-core versions that build

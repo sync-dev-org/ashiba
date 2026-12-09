@@ -7,6 +7,7 @@ import json
 import ntpath
 import os
 import subprocess
+import sys
 import tarfile
 import threading
 import traceback
@@ -33,7 +34,7 @@ def conan(tmp_path):
 
 
 @pytest.fixture
-def generated_environments(tmp_path, conan, run_conan):
+def generated_environments(tmp_path, conan, run_conan, write_profile):
     """Generate both environments directly with Conan, without ashiba preparation."""
     consumer = tmp_path / "separate graph"
     consumer.mkdir()
@@ -43,10 +44,11 @@ def generated_environments(tmp_path, conan, run_conan):
         "    generators = 'VirtualBuildEnv', 'VirtualRunEnv'\n"
     )
     profile = consumer / "profile"
-    profile.write_text(
-        "[settings]\nos=Linux\narch=x86_64\nbuild_type=Release\n"
-        "[buildenv]\nASHIBA_FIXTURE_BUILD=from-conan-build\n"
-        "[runenv]\nASHIBA_FIXTURE_RUN=from-conan-run\n"
+    write_profile(
+        profile,
+        settings={"build_type": "Release"},
+        extra="[buildenv]\nASHIBA_FIXTURE_BUILD=from-conan-build\n"
+        "[runenv]\nASHIBA_FIXTURE_RUN=from-conan-run\n",
     )
     generators = consumer / "generated environments"
     run_conan(
@@ -134,11 +136,16 @@ def test_generated_conan_environment_excludes_credentials_and_consumer_git(
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
         "GIT_CEILING_DIRECTORIES",
     }
-    script = generated_environments / f"conan{kind}.sh"
+    suffix = "bat" if os.name == "nt" else "sh"
+    script = generated_environments / f"conan{kind}.{suffix}"
     with script.open("a") as target:
         target.write("\n")
         for key in excluded:
-            target.write(f"export {key}=fixture-script-value\n")
+            target.write(
+                f'set "{key}=fixture-script-value"\n'
+                if os.name == "nt"
+                else f"export {key}=fixture-script-value\n"
+            )
     result = preparation.conan_environment(
         generated_environments,
         kind=kind,
@@ -154,10 +161,14 @@ def test_failed_generated_environment_activation_preserves_the_caller(
     generated_environments, kind
 ):
     """Activation failure leaves the parent unchanged and hides script output."""
-    script = generated_environments / f"conan{kind}.sh"
+    suffix = "bat" if os.name == "nt" else "sh"
+    script = generated_environments / f"conan{kind}.{suffix}"
     with script.open("a") as target:
         target.write(
-            "\nexport ASHIBA_FIXTURE_PARTIAL=changed\n"
+            '\nset "ASHIBA_FIXTURE_PARTIAL=changed"\n'
+            "echo fixture-private-activation-output >&2\nexit /b 7\n"
+            if os.name == "nt"
+            else "\nexport ASHIBA_FIXTURE_PARTIAL=changed\n"
             "echo fixture-private-activation-output >&2\nexit 7\n"
         )
     before = dict(os.environ)
@@ -636,13 +647,13 @@ def test_no_recipe_declaration_leaves_archive_preparation_empty(tmp_path, conan)
 
 
 @pytest.fixture
-def native_project(tmp_path, conan, run_conan):
+def native_project(tmp_path, conan, run_conan, write_profile):
     """Create tiny real Conan packages, profiles and a locked consumer graph."""
     profile = tmp_path / "profile"
-    profile.write_text(
-        "[settings]\nos=Linux\narch=x86_64\ncompiler=gcc\ncompiler.version=12\n"
-        "compiler.libcxx=libstdc++11\ncompiler.cppstd=17\nbuild_type=Release\n"
-        "[conf]\ntools.build:jobs=1\n"
+    write_profile(
+        profile,
+        settings={"compiler.cppstd": "17", "build_type": "Release"},
+        extra="[conf]\ntools.build:jobs=1\n",
     )
     env = dict(conan.environment)
     for name in ("cmake", "ninja", "dependency"):
@@ -842,7 +853,7 @@ def test_prepare_installs_once_and_returns_complete_generated_environment(
 @pytest.mark.req("SP-ASHIBA-046")
 @pytest.mark.parametrize("stage", ["recipes", "fetch", "install"])
 def test_python_added_for_windows_conan_is_absent_from_the_returned_environment(
-    native_project, tmp_path, monkeypatch, stage
+    native_project, tmp_path, monkeypatch, stage, python_command
 ):
     """The PATH entry for Conan's children on Windows does not reach later builds."""
     settings, env = native_project
@@ -850,13 +861,24 @@ def test_python_added_for_windows_conan_is_absent_from_the_returned_environment(
         settings, stage=stage, package_storage=Path(env["CONAN_HOME"]) / "p"
     )
     python = str(tmp_path / "running python")
+    executable = sys.executable
+    command = python_command(
+        Path(python),
+        "python",
+        "import subprocess, sys\n"
+        f"sys.exit(subprocess.run([{executable!r}, *sys.argv[1:]]).returncode)\n",
+    )
+    monkeypatch.setattr(sys, "executable", str(command))
     launched = []
 
     def windows_conan(version, output, *, environ=None):
         conan = checked_conan(version, output, environ=environ)
-        path = os.pathsep.join([python, conan.environment["PATH"]])
-        launched.append(path)
-        return replace(conan, environment={**conan.environment, "PATH": path})
+        if os.name != "nt":
+            # On POSIX, supply the same boundary result as checked_conan on Windows.
+            path = os.pathsep.join([python, conan.environment["PATH"]])
+            conan = replace(conan, environment={**conan.environment, "PATH": path})
+        launched.append(conan.environment["PATH"])
+        return conan
 
     monkeypatch.setattr(preparation, "checked_conan", windows_conan)
     result = preparation.prepare(settings, environ=env)
@@ -1158,7 +1180,15 @@ def configure_remote_recipe(settings, conan, tmp_path, names, location, run_cona
         (None, "extra", False),
         (("extra",), "extra", True),
         (("conancenter", "extra"), "extra", True),
-        (("team*",), "team*", True),
+        pytest.param(
+            ("team*",),
+            "team*",
+            True,
+            marks=pytest.mark.skipif(
+                os.name == "nt",
+                reason="Conan remote directories cannot contain * or ? on Windows",
+            ),
+        ),
         (("--team",), "--team", True),
     ],
 )
@@ -1308,11 +1338,38 @@ def test_declared_remotes_exclude_recipes_from_other_remotes(
 @pytest.mark.parametrize(
     ("declared", "other", "windows", "unmatched"),
     [
-        (("team*",), "team-extra", False, False),
-        (("team?",), "team1", False, False),
+        pytest.param(
+            ("team*",),
+            "team-extra",
+            False,
+            False,
+            marks=pytest.mark.skipif(
+                os.name == "nt",
+                reason="Conan remote directories cannot contain * or ? on Windows",
+            ),
+        ),
+        pytest.param(
+            ("team?",),
+            "team1",
+            False,
+            False,
+            marks=pytest.mark.skipif(
+                os.name == "nt",
+                reason="Conan remote directories cannot contain * or ? on Windows",
+            ),
+        ),
         (("team[1]",), "team1", False, False),
         (("team[1]",), None, False, True),
-        (("team*", "team[1]"), None, False, True),
+        pytest.param(
+            ("team*", "team[1]"),
+            None,
+            False,
+            True,
+            marks=pytest.mark.skipif(
+                os.name == "nt",
+                reason="Conan remote directories cannot contain * or ? on Windows",
+            ),
+        ),
         (("team",), "TEAM", True, False),
         (("conancenter",), "CONANCENTER", True, False),
         (("team/dev",), "team\\dev", True, False),

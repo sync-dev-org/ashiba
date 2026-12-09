@@ -78,8 +78,36 @@ def observe_processes(monkeypatch):
     return calls
 
 
+@pytest.fixture(scope="session")
+def native_compiler_paths():
+    """Windows native tests require the INCLUDE and LIB inherited from vcvars64."""
+    values = {"INCLUDE": "fixture-msvc-include", "LIB": "fixture-msvc-lib"}
+    if os.name == "nt":
+        inherited = {name: os.environ.get(name) for name in values}
+        missing = [name for name, value in inherited.items() if not value]
+        if missing:
+            pytest.fail(
+                "Windows native tests require vcvars64.bat to set "
+                + ", ".join(missing),
+                pytrace=False,
+            )
+        values = {
+            name: os.pathsep.join([value, inherited[name]])
+            for name, value in values.items()
+        }
+    return values
+
+
 @pytest.fixture
-def native_project(project, tmp_path, monkeypatch, run_conan):
+def native_project(
+    project,
+    tmp_path,
+    monkeypatch,
+    run_conan,
+    write_profile,
+    python_command,
+    native_compiler_paths,
+):
     """Package local CMake/Ninja launchers in a real, test-private Conan cache."""
     conan = checked_conan(
         "2.34.0",
@@ -87,11 +115,11 @@ def native_project(project, tmp_path, monkeypatch, run_conan):
         environ={**os.environ, "CONAN_HOME": str(tmp_path / "home")},
     )
     profile = project / "profile"
-    profile.write_text(
-        "[settings]\nos=Linux\narch=x86_64\ncompiler=gcc\n"
-        "compiler.version=12\ncompiler.libcxx=libstdc++11\n"
-        "compiler.cppstd=17\nbuild_type=Release\n"
-        "[conf]\ntools.build:jobs=1\n"
+    write_profile(
+        profile,
+        settings={"compiler.cppstd": "17", "build_type": "Release"},
+        extra="[conf]\ntools.build:jobs=1\n"
+        "tools.cmake.cmaketoolchain:generator=Ninja\n",
     )
     for name in ("cmake", "ninja"):
         executable = shutil.which(name)
@@ -99,24 +127,28 @@ def native_project(project, tmp_path, monkeypatch, run_conan):
         source = tmp_path / (name + "-source")
         source.mkdir()
         launcher = (
-            f"#!{sys.executable}\nimport os\n"
-            f"os.execv({executable!r}, [{executable!r}, *os.sys.argv[1:]])\n"
+            "import subprocess, sys\n"
+            f"sys.exit(subprocess.run([{executable!r}, *sys.argv[1:]]).returncode)\n"
         )
+        python_command(source / "launchers", name, launcher)
         (source / "conanfile.py").write_text(
-            "from conan import ConanFile\nfrom conan.tools.files import save\n"
+            "from conan import ConanFile\nfrom conan.tools.files import copy\n"
             "import os\nclass Tool(ConanFile):\n"
             f'    name = {name!r}\n    version = "1.0"\n'
             '    package_type = "application"\n'
+            '    exports_sources = "launchers/*"\n'
             "    def package(self):\n"
-            f'        path = os.path.join(self.package_folder, "bin", {name!r})\n'
-            f"        save(self, path, {launcher!r})\n"
-            "        os.chmod(path, 0o755)\n"
+            "        launchers = os.path.join(self.source_folder, 'launchers')\n"
+            "        copy(self, '*', src=launchers,\n"
+            "             dst=os.path.join(self.package_folder, 'bin'))\n"
             "    def package_info(self):\n"
             '        self.buildenv_info.prepend_path("PATH",\n'
             '            os.path.join(self.package_folder, "bin"))\n'
             '        self.buildenv_info.define("ASHIBA_FIXTURE_ENV", "from-conan")\n'
-            '        self.buildenv_info.define("INCLUDE", "fixture-msvc-include")\n'
-            '        self.buildenv_info.define("LIB", "fixture-msvc-lib")\n'
+            '        self.buildenv_info.define("INCLUDE",\n'
+            f"                                  {native_compiler_paths['INCLUDE']!r})\n"
+            '        self.buildenv_info.define("LIB",\n'
+            f"                                  {native_compiler_paths['LIB']!r})\n"
         )
         run_conan(
             [
@@ -249,6 +281,7 @@ def test_native_build_uses_one_install_and_restores_environment(
     tmp_path,
     monkeypatch,
     hook,
+    native_compiler_paths,
 ):
     """A real Conan environment reaches scikit-build-core and produces a wheel."""
     seen = []
@@ -256,8 +289,8 @@ def test_native_build_uses_one_install_and_restores_environment(
 
     def check_backend(*args, **kwargs):
         seen.append(os.environ["ASHIBA_FIXTURE_ENV"])
-        assert os.environ["INCLUDE"] == "fixture-msvc-include"
-        assert os.environ["LIB"] == "fixture-msvc-lib"
+        assert os.environ["INCLUDE"] == native_compiler_paths["INCLUDE"]
+        assert os.environ["LIB"] == native_compiler_paths["LIB"]
         assert str(tmp_path / "home" / "p") in os.environ["CMAKE_EXECUTABLE"]
         assert "GIT_DIR" not in os.environ
         return real_hook(*args, **kwargs)
@@ -281,7 +314,13 @@ def test_native_build_uses_one_install_and_restores_environment(
         assert any(n.endswith("/WHEEL") for n in wheel.namelist())
         if hook == "build_wheel":
             # The fixture's shared library uses the running host's suffix.
-            suffix = ".dylib" if sys.platform == "darwin" else ".so"
+            suffix = (
+                ".dll"
+                if os.name == "nt"
+                else ".dylib"
+                if sys.platform == "darwin"
+                else ".so"
+            )
             assert any(n.endswith(suffix) for n in wheel.namelist())
     assert_environment_restored(previous)
     assert not (native_project / "CMakeUserPresets.json").exists()
@@ -1244,7 +1283,7 @@ def test_sdist_bundles_export_sources_and_reexports_the_locked_revision(
     timestamp = members[root + "/PKG-INFO"][2]
     for member, metadata in members.items():
         if member.startswith(prefix):
-            executable = member.endswith("/sources/prepare.sh")
+            executable = os.name != "nt" and member.endswith("/sources/prepare.sh")
             expected_mode = (
                 0o755 if executable or metadata[0] == tarfile.DIRTYPE else 0o644
             )
@@ -1541,7 +1580,7 @@ def test_sdist_rejects_different_locked_references_before_creating_archive(
     "python_project", [True, False], ids=["pyproject", "standalone"]
 )
 def test_hook_and_wheel_command_use_the_same_platform_profiles(
-    native_project, tmp_path, monkeypatch, python_project, capsys
+    native_project, tmp_path, monkeypatch, python_project, capsys, host_executables
 ):
     """The wheel hook and wheel-purpose command pass the same file-selected profiles."""
     monkeypatch.setattr(sys, "platform", "linux")

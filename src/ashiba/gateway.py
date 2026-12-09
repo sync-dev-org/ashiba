@@ -156,7 +156,6 @@ def build_environment(
             operation,
             action,
             shell=True,
-            executable=environment.get("COMSPEC", "cmd.exe"),
         )
     else:
         activate = f". {shlex.quote(str(output / f'conan{kind}.sh'))} >/dev/null"
@@ -789,6 +788,7 @@ def checked_conan(
 ) -> Conan:
     """Prepare the process environment and check the consumer's exact CLI pin."""
     environment = _dependency_environment(os.environ if environ is None else environ)
+    environment["PYTHONIOENCODING"] = "utf-8"
     action = f"install the pinned CLI with: uv tool install conan=={version}"
     executable = shutil.which("conan", path=environment.get("PATH", os.defpath))
     if executable is None:

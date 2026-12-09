@@ -16,7 +16,7 @@ from ashiba.preparation import PreparationResult, prepare
 
 
 @pytest.fixture
-def project(tmp_path, monkeypatch):
+def project(tmp_path, monkeypatch, write_profile):
     root = tmp_path / "C++ project"
     root.mkdir()
     for name in os.environ:
@@ -31,13 +31,12 @@ def project(tmp_path, monkeypatch):
     (root / "conan.lock").write_text(
         json.dumps({"version": "0.5", "requires": [], "build_requires": []})
     )
-    profile = (
-        "[settings]\nos=Linux\narch=x86_64\ncompiler=gcc\ncompiler.version=12\n"
-        "compiler.libcxx=libstdc++11\ncompiler.cppstd=17\nbuild_type=Release\n"
-    )
     for source in ("file", "env", "arg"):
         for role in ("host", "build"):
-            (root / f"{source}-{role}").write_text(profile)
+            write_profile(
+                root / f"{source}-{role}",
+                settings={"compiler.cppstd": "17", "build_type": "Release"},
+            )
         (root / f"{source}-baseline.json").write_text("{}")
     (root / "ashiba.toml").write_text(
         'conan-version = "2.34.0"\nconsumer = "conanfile.py"\n'
@@ -515,19 +514,27 @@ def test_result_points_to_an_activation_script_that_applies_real_build_environme
     )
     captured = capsys.readouterr()
     report = json.loads(captured.out)
-    script = report["activation"]["sh"]
+    script = report["activation"]["cmd" if os.name == "nt" else "sh"]
     assert Path(script).is_file()
-    activated = subprocess.run(
-        [
+    command = (
+        f'call "{script}" >nul && "{sys.executable}" -c '
+        "\"import os, sys; sys.stdout.write(os.environ['ASHIBA_CLI_TOOL'])\""
+        if os.name == "nt"
+        else [
             "/bin/sh",
             "-c",
             '. "$1" >/dev/null && printf %s "$ASHIBA_CLI_TOOL"',
             "ashiba-cli-test",
             script,
-        ],
+        ]
+    )
+    options = {"shell": True} if os.name == "nt" else {}
+    activated = subprocess.run(
+        command,
         capture_output=True,
         text=True,
         check=True,
+        **options,
     )
     assert activated.stdout == "from-conan"
     assert "ASHIBA_CLI_TOOL" not in os.environ
@@ -578,13 +585,14 @@ def test_command_reports_only_generated_build_and_run_activation_paths(
         assert activation == {}
         return
     directory = Path(report["toolchain"]).parent
-    assert activation["sh"] == str(directory / "conanbuild.sh")
+    key, suffix = ("cmd", "bat") if os.name == "nt" else ("sh", "sh")
+    assert activation[key] == str(directory / f"conanbuild.{suffix}")
     if run_scripts:
-        assert activation["run_sh"] == str(directory / "conanrun.sh")
-        assert Path(activation["run_sh"]).is_file()
+        assert activation[f"run_{key}"] == str(directory / f"conanrun.{suffix}")
+        assert Path(activation[f"run_{key}"]).is_file()
     else:
         assert not any(key.startswith("run_") for key in activation)
-        assert not (directory / "conanrun.sh").exists()
+        assert not (directory / f"conanrun.{suffix}").exists()
 
 
 @pytest.mark.req("SP-ASHIBA-040")
@@ -789,7 +797,7 @@ def test_installed_command_entry_point_and_module_exit_codes(project):
     "purpose", [None, "wheel", "test"], ids=["default-cpp", "wheel", "test"]
 )
 def test_command_selects_the_platform_row_for_each_purpose(
-    project, monkeypatch, processes, capsys, python_project, purpose
+    project, monkeypatch, processes, capsys, python_project, purpose, host_executables
 ):
     """Default C++ and explicit wheel/test purposes install with their own profiles."""
     monkeypatch.setattr(sys, "platform", "linux")

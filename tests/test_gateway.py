@@ -99,18 +99,27 @@ def test_checked_conan_accepts_the_consumers_exact_cli_version(tmp_path, environ
 
 
 @pytest.fixture
-def running_python(tmp_path, environment, monkeypatch):
+def running_python(tmp_path, environment, monkeypatch, python_command):
     """Run ashiba from a directory outside a caller PATH that has no python."""
     caller, running = tmp_path / "caller tools", tmp_path / "running python"
-    caller.mkdir()
-    running.mkdir()
-    (caller / "conan").symlink_to(shutil.which("conan", path=environment["PATH"]))
-    (running / "python").symlink_to(sys.executable)
-    (running / "conan").write_text("#!/bin/sh\nexit 1\n")
-    (running / "conan").chmod(0o755)
+    conan = shutil.which("conan", path=environment["PATH"])
+    executable = sys.executable
+    python_command(
+        caller,
+        "conan",
+        "import subprocess, sys\n"
+        f"sys.exit(subprocess.run([{conan!r}, *sys.argv[1:]]).returncode)\n",
+    )
+    python = python_command(
+        running,
+        "python",
+        "import subprocess, sys\n"
+        f"sys.exit(subprocess.run([{executable!r}, *sys.argv[1:]]).returncode)\n",
+    )
+    python_command(running, "conan", "raise SystemExit(1)\n")
     environment["PATH"] = os.pathsep.join([str(caller), str(tmp_path / "other tools")])
     assert shutil.which("python", path=environment["PATH"]) is None
-    monkeypatch.setattr(sys, "executable", str(running / "python"))
+    monkeypatch.setattr(sys, "executable", str(python))
     return running
 
 
@@ -562,13 +571,45 @@ def test_failed_export_records_both_streams_or_reports_the_original_failure(
         assert "fixture export failure" in diagnostic
 
 
+@pytest.mark.req("SP-ASHIBA-040")
+def test_failed_conan_export_records_utf8_despite_the_callers_encoding(
+    tmp_path, environment
+):
+    """Both output streams retain Unicode when the caller requests Latin-1."""
+    environment["PYTHONIOENCODING"] = "latin-1"
+    before = dict(environment)
+    output = tmp_path / "preparation output"
+    conan = gateway.checked_conan(VERSION, output, environ=environment)
+    recipe = tmp_path / "broken-recipe"
+    recipe.mkdir()
+    (recipe / "conanfile.py").write_text(
+        "from conan import ConanFile\nimport sys\n"
+        "class Broken(ConanFile):\n"
+        "    def export(self):\n"
+        "        print('EXPORT_STDOUT 診断', file=sys.stdout)\n"
+        "        print('EXPORT_STDERR 診断', file=sys.stderr)\n"
+        "        raise Exception('fixture export failure')\n",
+        encoding="utf-8",
+    )
+    log = output / "logs" / "export-recipe.log"
+    with pytest.raises(AshibaError) as caught:
+        conan.export_recipe(recipe, "broken/1.0#" + "0" * 32)
+    assert caught.value.operation == "export recipe"
+    assert str(log) in str(caught.value)
+    diagnostic = log.read_text(encoding="utf-8")
+    assert "EXPORT_STDOUT 診断" in diagnostic
+    assert "EXPORT_STDERR 診断" in diagnostic
+    assert "fixture export failure" in diagnostic
+    assert environment == before
+
+
 @pytest.fixture
-def install_graph(tmp_path, environment, run_conan):
+def install_graph(tmp_path, environment, run_conan, write_profile):
     """Export a local graph with cached, host and build-context dependencies."""
     output = tmp_path / "out"
     conan = gateway.checked_conan(VERSION, output, environ=environment)
     profile = tmp_path / "profile"
-    profile.write_text("[settings]\nos=Linux\narch=x86_64\n")
+    write_profile(profile)
     references = {}
     for name in ("cached", "zeta", "alpha"):
         folder = tmp_path / name
@@ -726,6 +767,8 @@ def test_downloads_erase_credentials_and_do_not_expose_tokens(
             credentials = list(tmp_path.rglob("source_credentials.json"))
             if private:
                 (credential,) = credentials
+                assert credential.parent.parent.parent == tmp_path / "out"
+                assert credential.parent.parent.name.startswith(".recipe-download-")
                 observed_credentials.append(
                     (credential, stat.S_IMODE(credential.stat().st_mode))
                 )
@@ -788,9 +831,9 @@ def test_downloads_erase_credentials_and_do_not_expose_tokens(
     assert process_checks and all(process_checks)
     if private:
         assert observed_credentials
-        assert all(
-            mode == 0o600 and not path.exists() for path, mode in observed_credentials
-        )
+        assert all(not path.parent.parent.exists() for path, _ in observed_credentials)
+        if os.name != "nt":
+            assert all(mode == 0o600 for _, mode in observed_credentials)
     assert environment == before
     output = capsys.readouterr()
     assert token not in output.out + output.err
@@ -870,15 +913,20 @@ def test_build_environment_activates_all_conan_variables_without_changing_parent
     tmp_path, environment
 ):
     """Activation preserves Conan variables and strips repository inputs."""
-    (tmp_path / "conanbuild.sh").write_text(
-        "export FIXTURE_UNRELATED_CONAN_VALUE='full environment'\n"
-        "export PATH='/fixture/tool path:'\"$PATH\"\n"
+    prefix = str(tmp_path / "fixture tool path") + os.pathsep
+    script = tmp_path / ("conanbuild.bat" if os.name == "nt" else "conanbuild.sh")
+    script.write_text(
+        'set "FIXTURE_UNRELATED_CONAN_VALUE=full environment"\n'
+        f'set "PATH={prefix}%PATH%"\n'
+        if os.name == "nt"
+        else "export FIXTURE_UNRELATED_CONAN_VALUE='full environment'\n"
+        f"export PATH='{prefix}'\"$PATH\"\n"
     )
     environment.update(GIT_WORK_TREE="/foreign/git", GH_TOKEN="fixture-secret")
     before = dict(environment)
     result = gateway.build_environment(tmp_path, environ=environment)
     assert result["FIXTURE_UNRELATED_CONAN_VALUE"] == "full environment"
-    assert result["PATH"].startswith("/fixture/tool path:")
+    assert result["PATH"].startswith(prefix)
     assert "GH_TOKEN" not in result and "GIT_WORK_TREE" not in result
     assert environment == before
     assert "FIXTURE_UNRELATED_CONAN_VALUE" not in os.environ
@@ -886,7 +934,7 @@ def test_build_environment_activates_all_conan_variables_without_changing_parent
 
 @pytest.mark.req("SP-ASHIBA-039")
 def test_run_environment_keeps_library_paths_set_by_conans_run_script(
-    tmp_path, environment, run_conan
+    tmp_path, environment, run_conan, write_profile
 ):
     """Library search paths that Conan's run script prepends reach the result."""
     conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
@@ -901,9 +949,11 @@ def test_run_environment_keeps_library_paths_set_by_conans_run_script(
         "    generators = 'VirtualRunEnv'\n"
     )
     profile = tmp_path / "profile"
-    profile.write_text(
-        "[settings]\nos=Linux\narch=x86_64\nbuild_type=Release\n[runenv]\n"
-        + "".join(f"{name}=+(path){libraries}\n" for name in variables)
+    write_profile(
+        profile,
+        settings={"build_type": "Release"},
+        extra="[runenv]\n"
+        + "".join(f"{name}=+(path){libraries}\n" for name in variables),
     )
     generators = tmp_path / "generators"
     run_conan(
@@ -929,6 +979,64 @@ def test_run_environment_keeps_library_paths_set_by_conans_run_script(
         assert result[name].split(os.pathsep)[0] == str(libraries)
 
 
+@pytest.mark.req("SP-ASHIBA-039")
+@pytest.mark.req("SP-ASHIBA-011")
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows batch activation")
+@pytest.mark.parametrize("kind", ["build", "run"])
+@pytest.mark.parametrize("explicit_base", [False, True], ids=["empty", "explicit"])
+def test_windows_conan_environment_without_comspec(
+    tmp_path, environment, run_conan, monkeypatch, kind, explicit_base
+):
+    """Conan's batch environments activate without COMSPEC in the supplied base."""
+    conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
+    consumer = tmp_path / "consumer"
+    consumer.mkdir()
+    (consumer / "conanfile.py").write_text(
+        "from conan import ConanFile\nclass Consumer(ConanFile):\n"
+        "    settings = 'os', 'arch', 'build_type'\n"
+        "    generators = 'VirtualBuildEnv', 'VirtualRunEnv'\n"
+    )
+    profile = tmp_path / "profile"
+    profile.write_text(
+        "[settings]\nos=Windows\narch=x86_64\nbuild_type=Release\n"
+        "[buildenv]\nASHIBA_FIXTURE_BUILD=build value\n"
+        "[runenv]\nASHIBA_FIXTURE_RUN=run value\n"
+    )
+    generators = tmp_path / "generators"
+    run_conan(
+        [
+            conan.executable,
+            "install",
+            str(consumer),
+            "--profile:host",
+            str(profile),
+            "--profile:build",
+            str(profile),
+            "--output-folder",
+            str(generators),
+            "--no-remote",
+        ],
+        env=conan.environment,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert (generators / "conanbuild.bat").is_file()
+    assert (generators / "conanrun.bat").is_file()
+    monkeypatch.setenv("ASHIBA_FIXTURE_PARENT", "parent only")
+    base = {"ASHIBA_FIXTURE_BASE": "explicit"} if explicit_base else {}
+    before, process = dict(base), dict(os.environ)
+    result = gateway.build_environment(generators, kind=kind, environ=base)
+    assert result[f"ASHIBA_FIXTURE_{kind.upper()}"] == f"{kind} value"
+    if explicit_base:
+        assert result["ASHIBA_FIXTURE_BASE"] == "explicit"
+    else:
+        assert "ASHIBA_FIXTURE_BASE" not in result
+    assert "ASHIBA_FIXTURE_PARENT" not in result
+    assert base == before
+    assert dict(os.environ) == process
+
+
 @pytest.mark.req("SP-ASHIBA-011")
 def test_windows_environment_uses_the_aggregate_batch_script_once(
     tmp_path, environment, monkeypatch
@@ -942,7 +1050,7 @@ def test_windows_environment_uses_the_aggregate_batch_script_once(
         assert "conanbuild.bat" in command
         assert "conanvcvars" not in command
         assert "&&" in command and "call " in command.lower()
-        assert kwargs["executable"] == environment.get("COMSPEC", "cmd.exe")
+        assert "executable" not in kwargs
         assert kwargs["shell"] is True
         assert sys.executable in command
         return subprocess.CompletedProcess(
@@ -962,9 +1070,14 @@ def test_windows_environment_uses_the_aggregate_batch_script_once(
 def test_activation_failure_is_sanitized(tmp_path, environment, failure, monkeypatch):
     """Failed or malformed activation reports the operation and next action."""
     marker = "fixture-only-activation-diagnostic"
-    (tmp_path / "conanbuild.sh").write_text(
+    script = tmp_path / ("conanbuild.bat" if os.name == "nt" else "conanbuild.sh")
+    script.write_text(
         f"echo {marker} >&2\n"
-        + ("exit 1\n" if failure == "exit" else f"echo {marker}\n")
+        + (
+            ("exit /b 1\n" if os.name == "nt" else "exit 1\n")
+            if failure == "exit"
+            else f"echo {marker}\n"
+        )
     )
     if failure == "invalid-json":
         monkeypatch.setattr(
@@ -1133,8 +1246,26 @@ def test_remote_policy_updates_only_declared_names_with_different_values(
 @pytest.mark.parametrize(
     ("declared", "other", "disabled", "windows"),
     [
-        (("team*",), "team-extra", True, False),
-        (("team?",), None, False, False),
+        pytest.param(
+            ("team*",),
+            "team-extra",
+            True,
+            False,
+            marks=pytest.mark.skipif(
+                os.name == "nt",
+                reason="Conan remote directories cannot contain * or ? on Windows",
+            ),
+        ),
+        pytest.param(
+            ("team?",),
+            None,
+            False,
+            False,
+            marks=pytest.mark.skipif(
+                os.name == "nt",
+                reason="Conan remote directories cannot contain * or ? on Windows",
+            ),
+        ),
         (("team[",), None, False, False),
         (("team]",), None, False, False),
         (("team",), "TEAM", False, False),
