@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.1
+
+Bug fix. No migration is required.
+
+- Export locked recipe references that have a user but no channel
+  (`name/version@user#revision`). ashiba passes `--user` without `--channel` to
+  `conan export`, so these recipes can be prepared from the recipe archive and
+  from recipes bundled in an sdist.
+
 ## 0.4.0
 
 New feature with a breaking change. Migration is required for consumers that

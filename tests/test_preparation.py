@@ -39,11 +39,11 @@ def recipe_source(name, *, extra=""):
     ).encode()
 
 
-def export_fixture(tmp_path, conan, name="sdk", version="1.2.3"):
+def export_fixture(tmp_path, conan, name="sdk", version="1.2.3", *, namespace=""):
     folder = tmp_path / (name + "-source")
     folder.mkdir(exist_ok=True)
     (folder / "conanfile.py").write_bytes(recipe_source(name))
-    return conan.export_recipe(folder, f"{name}/{version}#" + "0" * 32)
+    return conan.export_recipe(folder, f"{name}/{version}{namespace}#" + "0" * 32)
 
 
 def archive_fixture(tmp_path, names=("sdk",)):
@@ -358,8 +358,9 @@ def test_cached_declared_recipes_need_no_authentication_or_archive_download(
 
 @pytest.mark.req("SP-ASHIBA-008")
 @pytest.mark.req("SP-ASHIBA-029")
+@pytest.mark.parametrize("namespace", ["", "@sync-dev-org"])
 def test_local_archive_exports_only_declared_locked_recipes_and_reuses_cached_ones(
-    tmp_path, conan, monkeypatch
+    tmp_path, conan, monkeypatch, namespace
 ):
     """Generic recipe names and lock groups select exact exports from an archive."""
     cached = export_fixture(tmp_path, conan, "first-sdk")
@@ -369,7 +370,7 @@ def test_local_archive_exports_only_declared_locked_recipes_and_reuses_cached_on
         tmp_path / "other-out",
         environ={**os.environ, "CONAN_HOME": str(tmp_path / "other-home")},
     )
-    missing = export_fixture(tmp_path, other, "other-sdk", "4.5.6")
+    missing = export_fixture(tmp_path, other, "other-sdk", "4.5.6", namespace=namespace)
     archive = archive_fixture(tmp_path, ("first-sdk", "other-sdk", "unrequested"))
     settings = settings_fixture(
         tmp_path,
@@ -419,11 +420,12 @@ def test_checksum_mismatch_stops_before_opening_or_extracting_the_archive(
 
 
 @pytest.mark.req("SP-ASHIBA-008")
+@pytest.mark.parametrize("namespace", ["", "@sync-dev-org"])
 def test_exported_revision_mismatch_stops_before_dependency_install(
-    tmp_path, conan, monkeypatch
+    tmp_path, conan, monkeypatch, namespace
 ):
     """Exporting different recipe contents prevents progression to Conan install."""
-    locked = "sdk/1.2.3#" + "0" * 32
+    locked = f"sdk/1.2.3{namespace}#" + "0" * 32
     settings = settings_fixture(
         tmp_path, {"requires": [locked]}, archive=archive_fixture(tmp_path)
     )

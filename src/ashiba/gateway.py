@@ -547,7 +547,7 @@ class Conan:
     def export_recipe(self, folder: Path, reference: str) -> str:
         """Export the locked name/version and return Conan's actual reference."""
         match = re.fullmatch(
-            r"([^/@#%\s]+)/([^/@#%\s]+)(?:@([^/#%\s]+)/([^/#%\s]+))?#[^#%\s]+",
+            r"([^/@#%\s]+)/([^/@#%\s]+)(?:@([^/#%\s]+)(?:/([^/#%\s]+))?)?#[^#%\s]+",
             reference,
         )
         action = "check the recipe contents and the consumer's locked reference"
@@ -558,7 +558,9 @@ class Conan:
         name, version, user, channel = match.groups()
         arguments = ["--name", name, "--version", version]
         if user is not None:
-            arguments += ["--user", user, "--channel", channel]
+            arguments += ["--user", user]
+        if channel is not None:
+            arguments += ["--channel", channel]
         result = _execute(
             [
                 self.executable,

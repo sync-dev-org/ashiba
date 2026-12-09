@@ -168,7 +168,10 @@ def test_unwritable_home_is_handled_before_the_first_conan_process(
 
 @pytest.mark.req("SP-ASHIBA-008")
 @pytest.mark.req("SP-ASHIBA-029")
-def test_recipe_cache_lookup_uses_the_exact_exported_revision(tmp_path, environment):
+@pytest.mark.parametrize("namespace", ["", "@sync-dev-org", "@sync-dev-org/stable"])
+def test_recipe_cache_lookup_uses_the_exact_exported_revision(
+    tmp_path, environment, monkeypatch, namespace
+):
     """A real exported recipe is reused only at its complete locked reference."""
     recipe = tmp_path / "recipe"
     recipe.mkdir()
@@ -176,13 +179,58 @@ def test_recipe_cache_lookup_uses_the_exact_exported_revision(tmp_path, environm
         'from conan import ConanFile\nclass SDK(ConanFile):\n    name = "sdk"\n'
     )
     conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
-    wrong = "sdk/1.2.3#" + "0" * 32
+    wrong = f"sdk/1.2.3{namespace}#" + "0" * 32
+    real_run = subprocess.run
+    exports = []
+
+    def run(command, **kwargs):
+        if command[1] == "export":
+            exports.append(command)
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(gateway.subprocess, "run", run)
     reference = conan.export_recipe(recipe, wrong)
-    assert reference.startswith("sdk/1.2.3#")
+    assert reference.startswith(f"sdk/1.2.3{namespace}#")
     assert reference != wrong
     assert conan.recipe_cached(reference)
     assert not conan.recipe_cached(wrong)
     assert Path(environment["CONAN_HOME"]).is_dir()
+    assert len(exports) == 1
+    assert ("--user" in exports[0]) == bool(namespace)
+    assert ("--channel" in exports[0]) == ("/stable" in namespace)
+
+
+@pytest.mark.req("SP-ASHIBA-008")
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "sdk/1.2.3",
+        "sdk/1.2.3#",
+        "/1.2.3#abc",
+        "sdk/#abc",
+        "sdk/1.2.3@#abc",
+        "sdk/1.2.3@/stable#abc",
+        "sdk/1.2.3@sync-dev-org/#abc",
+        "sdk/1.2.3@sync-dev-org/stable/extra#abc",
+        "sdk/1.2.3@sync dev org#abc",
+        "sdk/1.2.3@sync-dev-org#abc%1234",
+    ],
+)
+def test_invalid_locked_recipe_references_stop_before_export(
+    tmp_path, environment, monkeypatch, reference
+):
+    """Malformed locked references identify the input before Conan can export it."""
+    conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
+
+    def run(command, **kwargs):
+        pytest.fail("invalid references must stop before starting a process")
+
+    monkeypatch.setattr(gateway.subprocess, "run", run)
+    with pytest.raises(AshibaError) as caught:
+        conan.export_recipe(tmp_path / "recipe", reference)
+    assert caught.value.operation == "export recipe"
+    assert caught.value.reason == "invalid locked recipe reference"
+    assert "locked reference" in caught.value.next_action
 
 
 @pytest.mark.req("SP-ASHIBA-010")

@@ -16,7 +16,7 @@ requirements and put the wrapper on `backend-path`:
 
 ```toml
 [build-system]
-requires = ["ashiba==0.4.0", "conan==2.34.0", "scikit-build-core>=1.1,<2"]
+requires = ["ashiba==0.4.1", "conan==2.34.0", "scikit-build-core>=1.1,<2"]
 build-backend = "backend"
 backend-path = ["_build"]
 
@@ -388,7 +388,7 @@ request Conan user presets in the source directory, explicitly set
 Install the tools for a standalone C++ project, then prepare its `ashiba.toml`:
 
 ```sh
-uv tool install ashiba==0.4.0
+uv tool install ashiba==0.4.1
 uv tool install conan==2.34.0
 ashiba prepare . --purpose cpp --stage all
 ```

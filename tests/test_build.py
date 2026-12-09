@@ -764,6 +764,54 @@ def test_sdist_bundles_locked_cache_exports_without_changing_source(
 
 
 @pytest.mark.req("SP-ASHIBA-018")
+def test_sdist_bundles_user_only_references_for_preparation_in_a_fresh_cache(
+    project, recipe_project, tmp_path, monkeypatch
+):
+    """A bundled user-only recipe matches the lock without its original archive."""
+    conan, _, _, original_archive = recipe_project
+    reference = conan.export_recipe(
+        tmp_path / "recipes" / "sdk", "sdk/1.2.3@sync-dev-org#" + "0" * 32
+    )
+    (project / "conan.lock").write_text(json.dumps({"requires": [reference]}))
+    monkeypatch.setenv("CONAN_HOME", str(tmp_path / "build-home"))
+    calls = observe_processes(monkeypatch)
+    name = build.build_sdist(str(tmp_path / "sdist"))
+    assert any(command[1] == "export" for command in calls)
+    extracted = tmp_path / "unpacked"
+    with tarfile.open(tmp_path / "sdist" / name) as archive:
+        archive.extractall(extracted, filter="data")
+    original_archive.unlink()
+    unpacked = extracted / name.removesuffix(".tar.gz")
+    from dataclasses import replace
+
+    calls.clear()
+    result = build.prepare(
+        replace(
+            build.load_settings(unpacked),
+            stage="recipes",
+            output=tmp_path / "rebuilt-output",
+            conan_home=tmp_path / "fresh-home",
+            package_storage=tmp_path / "fresh-packages",
+        )
+    )
+    assert result.recipe_references == (reference,)
+    assert (
+        result.recipe_folders["sdk"] / "patches/fix.patch"
+    ).read_text() == "fixture patch\n"
+    fresh = checked_conan(
+        "2.34.0",
+        tmp_path / "check-output",
+        environ={**os.environ, "CONAN_HOME": str(tmp_path / "fresh-home")},
+    )
+    assert fresh.recipe_cached(reference)
+    assert any(command[1] == "export" for command in calls)
+    assert not any(
+        command[1] in ("source", "install") or Path(command[0]).stem == "gh"
+        for command in calls
+    )
+
+
+@pytest.mark.req("SP-ASHIBA-018")
 @pytest.mark.parametrize("declaration", [False, True])
 def test_sdist_without_inclusion_is_the_unmodified_backend_archive(
     project, tmp_path, monkeypatch, declaration
