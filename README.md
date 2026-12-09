@@ -17,7 +17,7 @@ requirements and put the wrapper on `backend-path`:
 
 ```toml
 [build-system]
-requires = ["ashiba==0.7.1", "conan==2.34.0"]
+requires = ["ashiba==0.8.0", "conan==2.34.0"]
 build-backend = "backend"
 backend-path = ["_build"]
 
@@ -523,9 +523,14 @@ retrieval operation and are removed before compilation.
 
 | Mode | Binary sources | Missing binaries |
 | --- | --- | --- |
-| `development` | Cache and optional binary archives; remote binaries require `remote-binaries = true`. | Build dependencies from source. CMake and Ninja binaries must already be available when remote binaries are disabled. |
+| `development` | Cache and optional binary archives; remote binaries require `remote-binaries = true`. | Build dependencies from source, including CMake and Ninja when remote binaries are enabled. When remote binaries are disabled, stop if CMake or Ninja binaries are missing. |
 | `offline` | Prepared cache only; no remote access or archive retrieval. | Stop and request cache preparation. |
 | `release` | Binary archives and cache; remotes supply recipes only. Requires `binaries` and `baseline`. | Build other dependencies from source; stop if CMake or Ninja binaries are missing. |
+
+A binary is missing when the mode's sources contain neither the requested
+package ID nor a binary that Conan can select as compatible. Every mode uses an
+available compatible binary before building the dependency from source or
+stopping. Conan and the dependency's recipe determine compatibility.
 
 Select one mode. The command rejects simultaneous mode choices before starting
 Conan. Release and offline modes reject `remote-binaries = true`.
@@ -615,7 +620,7 @@ their public sources. Check `restore.json` from `fetch` and
 Install the tools for a standalone C++ project, then prepare its `ashiba.toml`:
 
 ```sh
-uv tool install ashiba==0.7.1
+uv tool install ashiba==0.8.0
 uv tool install conan==2.34.0
 ashiba prepare . --purpose cpp --stage all
 ```

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.8.0
+
+Changes to how development and release installation select binaries. No
+configuration migration is required.
+
+- Use available binaries that Conan considers compatible in development and
+  release modes when the requested package ID has no binary. Previously,
+  `conan install` skipped compatible binaries in these modes and built the
+  dependency from source. Offline mode already used compatible binaries.
+- In development mode with `remote-binaries = true`, build CMake and Ninja from
+  source when neither the cache nor the declared remotes have their binaries.
+  Previously, preparation stopped. Development mode without remote binaries and
+  release mode still stop before installation when these binaries are missing.
+
 ## 0.7.1
 
 Bug fixes for Windows. There are no breaking changes or migrations.

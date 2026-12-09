@@ -240,7 +240,7 @@ def test_mode_argument_overrides_the_environment_and_selects_install_policy(
     (install,) = conan_calls(processes, ["install"])
     assert ("--no-remote" in install) == (mode == "offline")
     assert ("--build=never" in install) == (mode == "offline")
-    assert ("--build=missing:~cmake/*" in install) == (mode != "offline")
+    assert ("--build=missing" in install) == (mode != "offline")
 
 
 @pytest.mark.req("SP-ASHIBA-009")

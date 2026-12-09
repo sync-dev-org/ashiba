@@ -665,9 +665,14 @@ def native_project(tmp_path, conan, run_conan, write_profile):
             f"    name = {name!r}\n    version = '1.0'\n"
             "    settings = 'os', 'arch', 'compiler', 'build_type'\n"
             "    package_type = 'application'\n"
-            "    options = {'variant': ['a', 'b']}\n"
+            "    options = {'variant': ['a', 'b', 'compatible']}\n"
             "    default_options = {'variant': 'a'}\n"
+            "    def compatibility(self):\n"
+            "        if self.options.variant == 'compatible':\n"
+            "            return [{'options': [('variant', 'a')]}]\n"
             "    def build(self):\n"
+            f"        with open({str(tmp_path / 'built')!r}, 'a') as log:\n"
+            "            log.write(self.name + '\\n')\n"
             "        assert not os.environ.get('GIT_DIR')\n"
             "        assert not os.environ.get('GH_TOKEN')\n"
             "    def package(self):\n"
@@ -1167,6 +1172,195 @@ def configure_remote_recipe(settings, conan, tmp_path, names, location, run_cona
         check=True,
     )
     return reference
+
+
+@pytest.fixture
+def upload_binaries(conan, run_conan):
+    """Register an empty loopback remote and store what real Conan uploads to it."""
+    files = {}
+
+    class Remote(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def reply(self, status, content=b""):
+            self.send_response(status)
+            self.send_header("X-Conan-Server-Capabilities", "revisions")
+            if isinstance(content, dict):
+                self.send_header("Content-Type", "application/json")
+                content = json.dumps(content).encode()
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+
+        def do_PUT(self):
+            files[self.path] = self.rfile.read(int(self.headers["Content-Length"]))
+            self.reply(201)
+
+        def do_GET(self):
+            if self.path in ("/v1/ping", "/v2/users/check_credentials"):
+                return self.reply(200)
+            if self.path in files:
+                return self.reply(200, files[self.path])
+            # Uploaded paths end in revisions/<revision>/files/<name>, and each
+            # test uploads a single revision of every recipe and package.
+            parent, _, leaf = self.path.rpartition("/")
+            folder = f"{parent}/{'revisions' if leaf == 'latest' else leaf}/"
+            names = [
+                path.removeprefix(folder).split("/")[0]
+                for path in files
+                if path.startswith(folder)
+            ]
+            if not names:
+                return self.reply(404)
+            if leaf == "files":
+                return self.reply(200, {"files": dict.fromkeys(names, {})})
+            return self.reply(
+                200, {"revision": names[0], "time": "2026-01-01T00:00:00.000+0000"}
+            )
+
+    def run(*arguments):
+        run_conan(
+            [conan.executable, *arguments],
+            env=conan.environment,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Remote)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        run("remote", "add", "binaries", f"http://127.0.0.1:{server.server_port}")
+        yield lambda pattern: run("upload", pattern, "--remote=binaries", "--confirm")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.req("SP-ASHIBA-044")
+@pytest.mark.req("SP-ASHIBA-009")
+@pytest.mark.parametrize(
+    ("mode", "location"),
+    [
+        ("development", "cache"),
+        ("development", "remote"),
+        ("release", "archive"),
+        ("offline", "cache"),
+    ],
+)
+def test_available_compatible_binary_is_used_instead_of_building_the_dependency(
+    binary_job, conan, upload_binaries, tmp_path, mode, location, run_conan
+):
+    """Each mode installs its compatible binary when the requested ID is absent."""
+    settings, env, state, _ = binary_job
+    package_ids = {}
+    for variant in ("a", "compatible"):
+        # Forcing a build in the graph shows the ID requested before compatibility.
+        resolved = run_conan(
+            [
+                conan.executable,
+                "graph",
+                "info",
+                str(settings.consumer),
+                "--lockfile",
+                str(settings.lockfile),
+                "-pr:h",
+                settings.host_profile,
+                "-pr:b",
+                settings.build_profile,
+                "-o",
+                f"dependency/*:variant={variant}",
+                "--build=dependency/*",
+                "--no-remote",
+                "--format=json",
+            ],
+            env=conan.environment,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        nodes = json.loads(resolved.stdout)["graph"]["nodes"].values()
+        (requested,) = [node for node in nodes if node["name"] == "dependency"]
+        package_ids[variant] = requested["package_id"]
+    assert package_ids["compatible"] != package_ids["a"]
+    if location != "archive":
+        settings = replace(settings, baseline=None)
+        run_conan(
+            [
+                conan.executable,
+                "create",
+                str(tmp_path / "dependency"),
+                "-pr:h",
+                settings.host_profile,
+                "-pr:b",
+                settings.build_profile,
+                "--no-remote",
+            ],
+            env=conan.environment,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    if location == "remote":
+        settings = replace(settings, remote_binaries=True, remotes=("binaries",))
+        upload_binaries("dependency/1.0:*")
+        run_conan(
+            [conan.executable, "remove", "dependency/1.0:*", "-c"],
+            env=conan.environment,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    (tmp_path / "built").unlink()
+    result = preparation.prepare(
+        replace(settings, mode=mode, options={"dependency/*:variant": "compatible"}),
+        environ=env,
+    )
+    assert state["restored"].exists() == (location == "archive")
+    nodes = json.loads(result.install_graph.read_text())["graph"]["nodes"].values()
+    (selected,) = [node for node in nodes if node["name"] == "dependency"]
+    assert selected["package_id"] == package_ids["a"]
+    assert selected["binary"] == ("Download" if location == "remote" else "Cache")
+    assert result.built_packages == ()
+    assert not (tmp_path / "built").exists()
+
+
+@pytest.mark.req("SP-ASHIBA-009")
+@pytest.mark.parametrize("uploaded", [True, False], ids=["remote", "nowhere"])
+def test_development_with_remote_binaries_downloads_or_builds_uncached_tools(
+    native_project, upload_binaries, tmp_path, uploaded, run_conan
+):
+    """Uncached CMake/Ninja come from the remote, or from source when it has none."""
+    settings, env = native_project
+    for tool in ("cmake", "ninja"):
+        if uploaded:
+            upload_binaries(f"{tool}/1.0:*")
+        run_conan(
+            ["conan", "remove", f"{tool}/1.0:*", "-c"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    (tmp_path / "built").unlink()
+    result = preparation.prepare(
+        replace(settings, remote_binaries=True, remotes=("binaries",)), environ=env
+    )
+    nodes = json.loads(result.install_graph.read_text())["graph"]["nodes"].values()
+    expected = "Download" if uploaded else "Build"
+    assert {
+        node["name"]: node["binary"]
+        for node in nodes
+        if node["name"] in ("cmake", "ninja")
+    } == {"cmake": expected, "ninja": expected}
+    assert sorted((tmp_path / "built").read_text().split()) == (
+        ["dependency"] if uploaded else ["cmake", "dependency", "ninja"]
+    )
+    assert result.environment["ASHIBA_FIXTURE_CMAKE"] == "from-conan"
+    assert result.environment["ASHIBA_FIXTURE_NINJA"] == "from-conan"
 
 
 @pytest.mark.req("SP-ASHIBA-037")

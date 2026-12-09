@@ -544,11 +544,8 @@ class Conan:
         action = (
             "prepare the cache with ashiba prepare --stage all, then retry the build"
         )
-        policy = (
-            ["--build=never"]
-            if offline
-            else ["--build=missing:~cmake/*", "--build=missing:~ninja/*"]
-        )
+        # missing:<pattern> skips compatible binaries of the packages it may build.
+        policy = "--build=never" if offline else "--build=missing"
         result = _execute(
             [
                 self.executable,
@@ -556,7 +553,7 @@ class Conan:
                 *graph,
                 "--output-folder",
                 str(output),
-                *policy,
+                policy,
                 "--format=json",
             ],
             self.environment,
