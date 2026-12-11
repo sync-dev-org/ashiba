@@ -1,6 +1,7 @@
 """PEP 517/660 hooks and the small public API used by consumer wrappers."""
 
 import gzip
+import json
 import os
 import shutil
 import tarfile
@@ -39,6 +40,7 @@ __all__ = [
 ]
 
 _Config = Mapping[str, str | list[str]]
+_CMAKE_GENERATOR = "Ninja"
 
 
 def _delegate():
@@ -83,6 +85,31 @@ def _disable_cmake(config: dict[str, str | list[str]]) -> None:
     config.update({"wheel.cmake": "false", "sdist.cmake": "false"})
     # scikit-build-core reads environment values before config settings.
     os.environ.update(SKBUILD_WHEEL_CMAKE="false", SKBUILD_SDIST_CMAKE="false")
+
+
+def _check_generator(toolchain: Path, host_profile: str) -> None:
+    """Check Conan's generated consumer preset before starting native tools."""
+    presets = toolchain.parent / "CMakePresets.json"
+    operation = "check consumer CMake generator"
+    try:
+        document = json.loads(presets.read_text(encoding="utf-8"))
+        generator = document["configurePresets"][0]["generator"]
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        raise AshibaError(
+            operation,
+            f"cannot read the generated consumer CMake generator from {presets}",
+            "enable CMakeToolchain in the consumer recipe and regenerate a readable "
+            "CMakePresets.json",
+        ) from None
+    if generator != _CMAKE_GENERATOR:
+        raise AshibaError(
+            operation,
+            f"Conan generated consumer CMake generator {generator!r}, "
+            f"expected {_CMAKE_GENERATOR}",
+            f"in host profile {host_profile} [conf], set "
+            f"&:tools.cmake.cmaketoolchain:generator={_CMAKE_GENERATOR}; "
+            "place the &: generator conf after broader generator conf entries",
+        )
 
 
 class Backend:
@@ -215,6 +242,14 @@ class Backend:
             ):
                 if define.name == "CMAKE_TOOLCHAIN_FILE":
                     supplied = define.value
+            if not supplied:
+                settings = replace(
+                    settings,
+                    conf={
+                        **settings.conf,
+                        "&:tools.cmake.cmaketoolchain:generator": _CMAKE_GENERATOR,
+                    },
+                )
             result = prepare(
                 settings,
                 toolchain=Path(supplied) if supplied else None,
@@ -225,6 +260,8 @@ class Backend:
                     "the selected preparation stage did not provide a toolchain",
                     "select stage=all or stage=install for a wheel build",
                 )
+            if not supplied:
+                _check_generator(result.toolchain, settings.host_profile)
             with _environment(result.environment):
                 cmake, ninja = shutil.which("cmake"), shutil.which("ninja")
                 tool_action = (
@@ -252,7 +289,9 @@ class Backend:
                             ", ".join(outside) + " are outside Conan package storage",
                             tool_action,
                         )
-                os.environ.update(CMAKE_EXECUTABLE=cmake, CMAKE_GENERATOR="Ninja")
+                os.environ.update(
+                    CMAKE_EXECUTABLE=cmake, CMAKE_GENERATOR=_CMAKE_GENERATOR
+                )
                 config.setdefault(
                     "cmake.define.CMAKE_TOOLCHAIN_FILE", str(result.toolchain)
                 )

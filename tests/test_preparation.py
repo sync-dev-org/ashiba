@@ -6,6 +6,7 @@ import io
 import json
 import ntpath
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -646,10 +647,32 @@ def test_no_recipe_declaration_leaves_archive_preparation_empty(tmp_path, conan)
     assert not settings.output.exists()
 
 
-@pytest.fixture
-def native_project(tmp_path, conan, run_conan, write_profile):
-    """Create tiny real Conan packages, profiles and a locked consumer graph."""
-    profile = tmp_path / "profile"
+def template_conan(root):
+    """Check the pinned CLI for a template directory's own Conan home."""
+    return checked_conan(
+        "2.34.0",
+        root / "out",
+        environ={**os.environ, "CONAN_HOME": str(root / "home")},
+    )
+
+
+def copy_template(template, tmp_path, conan):
+    """Give one test a private copy of a prepared project and its Conan home.
+
+    The Conan cache database stores package folders relative to the cache, so the
+    copied home works in the test's directory. The copy replaces only files that
+    the test's fresh home also has, as the template home started the same way.
+    """
+    shutil.copytree(template, tmp_path, symlinks=True, dirs_exist_ok=True)
+    return load_settings(tmp_path, environ={}), dict(conan.environment)
+
+
+@pytest.fixture(scope="session")
+def native_project_template(tmp_path_factory, run_conan, write_profile):
+    """Create tiny real Conan packages, profiles and a locked consumer graph once."""
+    root = tmp_path_factory.mktemp("native-project")
+    conan = template_conan(root)
+    profile = root / "profile"
     write_profile(
         profile,
         settings={"compiler.cppstd": "17", "build_type": "Release"},
@@ -657,8 +680,10 @@ def native_project(tmp_path, conan, run_conan, write_profile):
     )
     env = dict(conan.environment)
     for name in ("cmake", "ninja", "dependency"):
-        folder = tmp_path / name
+        folder = root / name
         folder.mkdir()
+        # Builds append to "built" beside the Conan home that runs them, so each
+        # test's copy of this cache records its builds in its own directory.
         (folder / "conanfile.py").write_text(
             "from conan import ConanFile\nfrom conan.tools.files import save\n"
             "import os\nclass Package(ConanFile):\n"
@@ -671,7 +696,9 @@ def native_project(tmp_path, conan, run_conan, write_profile):
             "        if self.options.variant == 'compatible':\n"
             "            return [{'options': [('variant', 'a')]}]\n"
             "    def build(self):\n"
-            f"        with open({str(tmp_path / 'built')!r}, 'a') as log:\n"
+            "        home = os.environ['CONAN_HOME']\n"
+            "        built = os.path.join(os.path.dirname(home), 'built')\n"
+            "        with open(built, 'a') as log:\n"
             "            log.write(self.name + '\\n')\n"
             "        assert not os.environ.get('GIT_DIR')\n"
             "        assert not os.environ.get('GH_TOKEN')\n"
@@ -701,7 +728,7 @@ def native_project(tmp_path, conan, run_conan, write_profile):
                 text=True,
                 check=True,
             )
-    consumer = tmp_path / "conanfile.py"
+    consumer = root / "conanfile.py"
     consumer.write_text(
         "from conan import ConanFile\nclass Consumer(ConanFile):\n"
         "    settings = 'os', 'arch', 'compiler', 'build_type'\n"
@@ -709,7 +736,7 @@ def native_project(tmp_path, conan, run_conan, write_profile):
         "    tool_requires = 'cmake/1.0', 'ninja/1.0'\n"
         "    generators = 'CMakeToolchain', 'VirtualBuildEnv'\n"
     )
-    lock = tmp_path / "conan.lock"
+    lock = root / "conan.lock"
     run_conan(
         [
             conan.executable,
@@ -729,13 +756,19 @@ def native_project(tmp_path, conan, run_conan, write_profile):
         text=True,
         check=True,
     )
-    config = tmp_path / "ashiba.toml"
+    config = root / "ashiba.toml"
     config.write_text(
         'conan-version = "2.34.0"\nconsumer = "conanfile.py"\n'
         'lockfile = "conan.lock"\nhost-profile = "./profile"\n'
         'build-profile = "./profile"\noutput = "out"\n'
     )
-    return load_settings(tmp_path, environ={}), env
+    return root
+
+
+@pytest.fixture
+def native_project(native_project_template, tmp_path, conan):
+    """Copy the tiny packages, profiles and locked consumer graph for one test."""
+    return copy_template(native_project_template, tmp_path, conan)
 
 
 def observe_processes(monkeypatch):
@@ -998,20 +1031,22 @@ def test_remote_binary_choice_is_rejected_outside_development(native_project, mo
         )
 
 
-@pytest.fixture
-def binary_job(native_project, tmp_path, monkeypatch, run_conan):
-    """Replace authenticated retrieval; the fetched fixture uses real cache restore."""
-    settings, env = native_project
-    source = tmp_path / "dependency"
+@pytest.fixture(scope="session")
+def binary_job_template(native_project_template, tmp_path_factory, run_conan):
+    """Save the dependency binary from the native project to a local archive once."""
+    root = tmp_path_factory.mktemp("binary-job")
+    shutil.copytree(native_project_template, root, symlinks=True, dirs_exist_ok=True)
+    env = dict(template_conan(root).environment)
+    source = root / "dependency"
     run_conan(
         [
             "conan",
             "create",
             str(source),
             "-pr:h",
-            str(tmp_path / "profile"),
+            str(root / "profile"),
             "-pr:b",
-            str(tmp_path / "profile"),
+            str(root / "profile"),
             "--no-remote",
         ],
         env=env,
@@ -1019,9 +1054,9 @@ def binary_job(native_project, tmp_path, monkeypatch, run_conan):
         text=True,
         check=True,
     )
-    archive = tmp_path / "binary.tgz"
+    archive = root / "binary.tgz"
     # Conan writes pkglist.json directly in the temporary directory while saving.
-    temporary = tmp_path / "conan-save"
+    temporary = root / "conan-save"
     temporary.mkdir()
     run_conan(
         ["conan", "cache", "save", "dependency/1.0:*", "--file", str(archive)],
@@ -1037,6 +1072,14 @@ def binary_job(native_project, tmp_path, monkeypatch, run_conan):
         text=True,
         check=True,
     )
+    return root
+
+
+@pytest.fixture
+def binary_job(binary_job_template, tmp_path, conan, monkeypatch):
+    """Replace authenticated retrieval; the fetched fixture uses real cache restore."""
+    settings, env = copy_template(binary_job_template, tmp_path, conan)
+    archive = tmp_path / "binary.tgz"
     baseline = tmp_path / "baseline.json"
     baseline.write_text('{"host": [], "build": []}')
     catalog = tmp_path / "catalog.json"
@@ -1144,32 +1187,43 @@ def add_local_remote(conan, directory, name, run_conan):
     )
 
 
-def configure_remote_recipe(settings, conan, tmp_path, names, location, run_conan):
-    """Put one locked recipe in a local remote and remove its cached export."""
+@pytest.fixture(scope="session")
+def remote_recipe(native_project_template, tmp_path_factory):
+    """Export the remote-only recipe once, in its own home, to learn its revision.
+
+    The revision depends only on the exported conanfile.py, so every test's remote
+    serves the same locked reference without exporting to the test's cache.
+    """
+    root = tmp_path_factory.mktemp("remote-recipe")
+    folder = root / "remoteonly"
+    folder.mkdir()
+    content = (
+        (native_project_template / "dependency" / "conanfile.py")
+        .read_text()
+        .replace("name = 'dependency'", "name = 'remoteonly'")
+    )
+    (folder / "conanfile.py").write_text(content)
+    reference = template_conan(root).export_recipe(folder, "remoteonly/1.0#" + "0" * 32)
+    return content, reference
+
+
+def configure_remote_recipe(
+    settings, conan, tmp_path, names, location, remote_recipe, run_conan
+):
+    """Lock one recipe that only a local remote has, outside the test's cache."""
+    content, reference = remote_recipe
     directories = {name: tmp_path / f"remote-{i}" for i, name in enumerate(names)}
     for name, directory in directories.items():
         add_local_remote(conan, directory, name, run_conan=run_conan)
     folder = directories[location] / "recipes" / "remoteonly" / "all"
     folder.mkdir(parents=True)
-    (folder / "conanfile.py").write_text(
-        (tmp_path / "dependency" / "conanfile.py")
-        .read_text()
-        .replace("name = 'dependency'", "name = 'remoteonly'")
-    )
+    (folder / "conanfile.py").write_text(content)
     (folder.parent / "config.yml").write_text('versions:\n  "1.0":\n    folder: all\n')
-    reference = conan.export_recipe(folder, "remoteonly/1.0#" + "0" * 32)
     lock = json.loads(settings.lockfile.read_text())
     lock["requires"] = [reference]
     settings.lockfile.write_text(json.dumps(lock))
     settings.consumer.write_text(
         settings.consumer.read_text().replace("dependency/1.0", "remoteonly/1.0")
-    )
-    run_conan(
-        [conan.executable, "remove", "remoteonly/1.0", "-c"],
-        env=conan.environment,
-        capture_output=True,
-        text=True,
-        check=True,
     )
     return reference
 
@@ -1387,7 +1441,15 @@ def test_development_with_remote_binaries_downloads_or_builds_uncached_tools(
     ],
 )
 def test_online_preparation_limits_recipe_resolution_to_declared_remotes(
-    binary_job, conan, tmp_path, mode, declared, location, succeeds, run_conan
+    binary_job,
+    conan,
+    tmp_path,
+    mode,
+    declared,
+    location,
+    succeeds,
+    remote_recipe,
+    run_conan,
 ):
     """Graph, restore and install share names and cannot fetch from other remotes."""
     settings, env, state, _ = binary_job
@@ -1397,6 +1459,7 @@ def test_online_preparation_limits_recipe_resolution_to_declared_remotes(
         tmp_path,
         tuple(dict.fromkeys(("conancenter", "extra", *(declared or ())))),
         location,
+        remote_recipe,
         run_conan=run_conan,
     )
     settings = replace(settings, mode=mode, options={})
@@ -1444,7 +1507,14 @@ def test_online_preparation_limits_recipe_resolution_to_declared_remotes(
 @pytest.mark.parametrize("operation", ["graph", "restore", "install"])
 @pytest.mark.parametrize("declared", [None, ("team",), ("team", "backup")])
 def test_declared_remotes_exclude_recipes_from_other_remotes(
-    binary_job, conan, tmp_path, monkeypatch, operation, declared, run_conan
+    binary_job,
+    conan,
+    tmp_path,
+    monkeypatch,
+    operation,
+    declared,
+    remote_recipe,
+    run_conan,
 ):
     """Each retrieval operation uses only declared remotes, including the default."""
     settings, env, state, _ = binary_job
@@ -1455,6 +1525,7 @@ def test_declared_remotes_exclude_recipes_from_other_remotes(
         tmp_path,
         ("conancenter", *names, "team-extra"),
         "team-extra",
+        remote_recipe,
         run_conan=run_conan,
     )
     settings = replace(
@@ -1579,6 +1650,7 @@ def test_remote_selection_mismatch_stops_before_any_retrieval(
     other,
     windows,
     unmatched,
+    remote_recipe,
     run_conan,
 ):
     """Unintended matches or unmatched declarations stop all dependency work."""
@@ -1587,7 +1659,13 @@ def test_remote_selection_mismatch_stops_before_any_retrieval(
         dict.fromkeys(("conancenter", *declared, *((other,) if other else ())))
     )
     reference = configure_remote_recipe(
-        settings, conan, tmp_path, names, declared[0], run_conan=run_conan
+        settings,
+        conan,
+        tmp_path,
+        names,
+        declared[0],
+        remote_recipe,
+        run_conan=run_conan,
     )
     settings = replace(
         settings,

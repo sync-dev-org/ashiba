@@ -5,7 +5,6 @@ import hashlib
 import importlib.util
 import json
 import os
-import platform
 import re
 import shlex
 import shutil
@@ -13,6 +12,7 @@ import subprocess
 import sys
 import tarfile
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -98,33 +98,37 @@ def native_compiler_paths():
     return values
 
 
-@pytest.fixture
-def native_project(
-    project,
-    tmp_path,
-    monkeypatch,
+@pytest.fixture(scope="session")
+def native_project_template(
+    tmp_path_factory,
     run_conan,
     write_profile,
     python_command,
     native_compiler_paths,
 ):
-    """Package local CMake/Ninja launchers in a real, test-private Conan cache."""
+    """Package local CMake/Ninja launchers and lock a consumer in a real cache once.
+
+    The template has the test directory's layout: the Conan home, the launcher
+    sources, and the profile, recipe and lock in the consumer project.
+    """
+    root = tmp_path_factory.mktemp("native-project")
+    project = root / "project"
+    project.mkdir()
     conan = checked_conan(
         "2.34.0",
-        tmp_path / "output",
-        environ={**os.environ, "CONAN_HOME": str(tmp_path / "home")},
+        root / "output",
+        environ={**os.environ, "CONAN_HOME": str(root / "home")},
     )
     profile = project / "profile"
     write_profile(
         profile,
         settings={"compiler.cppstd": "17", "build_type": "Release"},
-        extra="[conf]\ntools.build:jobs=1\n"
-        "tools.cmake.cmaketoolchain:generator=Ninja\n",
+        extra="[conf]\ntools.build:jobs=1\n",
     )
     for name in ("cmake", "ninja"):
         executable = shutil.which(name)
         assert executable, f"the host needs {name} for the tiny native fixture"
-        source = tmp_path / (name + "-source")
+        source = root / (name + "-source")
         source.mkdir()
         launcher = (
             "import subprocess, sys\n"
@@ -191,9 +195,34 @@ def native_project(
         text=True,
         check=True,
     )
+    return root
+
+
+@pytest.fixture
+def native_project(native_project_template, project, tmp_path, monkeypatch):
+    """Copy the packaged launchers and locked consumer into a test-private cache.
+
+    The Conan cache database stores package folders relative to the cache, so the
+    copied home works in the test's directory.
+    """
+    shutil.copytree(
+        native_project_template, tmp_path, symlinks=True, dirs_exist_ok=True
+    )
     monkeypatch.setenv("CONAN_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("ASHIBA_PACKAGE_STORAGE", str(tmp_path / "home" / "p"))
     return project
+
+
+@pytest.fixture
+def msvc_profile(native_project):
+    """Generate Windows toolchain inputs without compiling for another test host."""
+    profile = native_project / "msvc-profile"
+    profile.write_text(
+        "[settings]\nos=Windows\narch=x86_64\ncompiler=msvc\n"
+        "compiler.version=194\ncompiler.runtime=dynamic\n"
+        "compiler.runtime_type=Release\ncompiler.cppstd=17\nbuild_type=Release\n"
+    )
+    return profile
 
 
 @pytest.mark.req("SP-ASHIBA-015")
@@ -326,6 +355,238 @@ def test_native_build_uses_one_install_and_restores_environment(
     assert not (native_project / "CMakeUserPresets.json").exists()
 
 
+@pytest.mark.req("SP-ASHIBA-050")
+@pytest.mark.parametrize("hook", ["build_wheel", "build_editable"])
+@pytest.mark.parametrize(
+    "selection",
+    ["default", "recipe", "profile", "conf", "consumer-conf"],
+)
+def test_build_hook_generates_ninja_for_the_msvc_consumer(
+    native_project, msvc_profile, tmp_path, hook, selection
+):
+    """Wheel preparation overrides consumer choices, including MSVC's default."""
+    if selection == "profile":
+        with msvc_profile.open("a") as destination:
+            destination.write(
+                "[conf]\ntools.cmake.cmaketoolchain:generator=Visual Studio 17 2022\n"
+            )
+    if selection == "recipe":
+        recipe = native_project / "conanfile.py"
+        recipe.write_text(
+            recipe.read_text().replace(
+                '    generators = "CMakeToolchain", "VirtualBuildEnv"\n',
+                '    generators = "VirtualBuildEnv"\n'
+                "    def generate(self):\n"
+                "        from conan.tools.cmake import CMakeToolchain\n"
+                "        CMakeToolchain(self, generator='Visual Studio 17 2022')"
+                ".generate()\n",
+            )
+        )
+    settings = replace(
+        build.load_settings(native_project), host_profile=str(msvc_profile)
+    )
+    generator = "tools.cmake.cmaketoolchain:generator"
+    if selection == "conf":
+        settings = replace(settings, conf={generator: "Visual Studio 17 2022"})
+    elif selection == "consumer-conf":
+        settings = replace(settings, conf={"&:" + generator: "Visual Studio 17 2022"})
+    original_conf = dict(settings.conf)
+    observed = []
+
+    def configure(result, config):
+        presets = json.loads(
+            (result.toolchain.parent / "CMakePresets.json").read_text()
+        )["configurePresets"]
+        assert {preset["generator"] for preset in presets} == {"Ninja"}
+        toolchain = result.toolchain.read_text()
+        assert "CMAKE_GENERATOR_PLATFORM" not in toolchain
+        assert "CMAKE_GENERATOR_TOOLSET" not in toolchain
+        assert os.environ["CMAKE_GENERATOR"] == "Ninja"
+        observed.append(result)
+        # Generation can use a Windows host profile on every test host. Native
+        # compilation with that profile is covered on Windows before release.
+        return {**config, "wheel.cmake": "false"}
+
+    backend = build.Backend(settings=settings, configure=configure)
+    wheel = getattr(backend, hook)(str(tmp_path / "dist"))
+    assert (tmp_path / "dist" / wheel).is_file()
+    assert len(observed) == 1
+    assert settings.conf == original_conf
+
+
+@pytest.mark.req("SP-ASHIBA-050")
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.parametrize("hook", ["build_wheel", "build_editable"])
+def test_build_hook_reports_profile_order_that_overrides_the_consumer_generator(
+    native_project, msvc_profile, tmp_path, monkeypatch, hook
+):
+    """A conflicting profile stops before CMake and explains the conf to correct."""
+    with msvc_profile.open("a") as destination:
+        destination.write(
+            "[conf]\n"
+            "&:tools.cmake.cmaketoolchain:generator=Visual Studio 17 2022\n"
+            "*:tools.cmake.cmaketoolchain:generator=Visual Studio 17 2022\n"
+        )
+    settings = replace(
+        build.load_settings(native_project), host_profile=str(msvc_profile)
+    )
+    calls = observe_processes(monkeypatch)
+    previous = dict(os.environ)
+    with pytest.raises(AshibaError) as caught:
+        # Without validation, the real backend would succeed with CMake off.
+        # The failure must therefore come from checking the generated preset.
+        getattr(build.Backend(settings=settings), hook)(
+            str(tmp_path / "dist"), {"wheel.cmake": "false"}
+        )
+    assert "generator" in caught.value.operation.lower()
+    assert "Visual Studio 17 2022" in caught.value.reason
+    assert "Ninja" in caught.value.reason
+    action = caught.value.next_action
+    assert str(msvc_profile) in action
+    assert "[conf]" in action and "&:" in action
+    assert "generator" in action and "after" in action
+    assert not any(Path(command[0]).stem in ("cmake", "ninja") for command in calls)
+    assert not (tmp_path / "dist").exists()
+    assert_environment_restored(previous)
+
+
+@pytest.mark.req("SP-ASHIBA-050")
+@pytest.mark.req("SP-ASHIBA-033")
+def test_build_hook_passes_the_same_consumer_generator_to_restore_and_install(
+    native_project, tmp_path, monkeypatch
+):
+    """Binary restoration and installation receive identical Conan graph inputs."""
+    baseline = native_project / "baseline.json"
+    baseline.write_text('{"host": [], "build": []}')
+    config = native_project / "pyproject.toml"
+    with config.open("a") as destination:
+        destination.write(
+            'baseline = "baseline.json"\n'
+            '[tool.ashiba.binaries]\nrepository = "example/dependencies"\n'
+            'catalog-tag = "binary-v1"\n'
+            f'catalog-sha256 = "{"a" * 64}"\n'
+            f'tool-commit = "{"b" * 40}"\n'
+        )
+    graph_file = tmp_path / "restore-graph.json"
+    real_run = subprocess.run
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if command[:3] == ["gh", "auth", "token"]:
+            return subprocess.CompletedProcess(command, 0, "fixture-token", "")
+        if command[:2] == ["gh", "api"]:
+            return subprocess.CompletedProcess(
+                command,
+                0,
+                "import json, sys\nfrom pathlib import Path\n"
+                f"Path({str(graph_file)!r}).write_text(\n"
+                "    json.dumps(sys.argv[sys.argv.index('--') + 1:]))\n"
+                "print(json.dumps({'schema': 1, 'restored': [], 'misses': []}))\n",
+                "",
+            )
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    wheel = build.build_wheel(str(tmp_path / "dist"), {"wheel.cmake": "false"})
+    assert (tmp_path / "dist" / wheel).is_file()
+    (install,) = [call for call in calls if call[1:2] == ["install"]]
+    restored = json.loads(graph_file.read_text())
+    assert restored == install[2 : install.index("--output-folder")]
+    assert "&:tools.cmake.cmaketoolchain:generator=Ninja" in restored
+
+
+@pytest.mark.req("SP-ASHIBA-050")
+@pytest.mark.parametrize("selection", ["profile", "recipe"])
+def test_build_hook_keeps_the_generator_of_a_source_built_dependency(
+    native_project, tmp_path, run_conan, selection
+):
+    """Only the consumer uses Ninja; a dependency builds with its selected generator."""
+    source = tmp_path / "generator-dependency"
+    source.mkdir()
+    (source / "conanfile.py").write_text(
+        "from conan import ConanFile\n"
+        "from conan.tools.cmake import CMakeToolchain\n"
+        "from conan.tools.files import copy\n"
+        "class Dependency(ConanFile):\n"
+        "    name = 'generator-dependency'\n    version = '1.0'\n"
+        "    package_type = 'application'\n"
+        "    settings = 'os', 'arch', 'compiler', 'build_type'\n"
+        "    def generate(self):\n"
+        "        CMakeToolchain(self, generator='Ninja Multi-Config').generate()\n"
+        "    def package(self):\n"
+        "        copy(self, 'CMakePresets.json', src=self.generators_folder,\n"
+        "             dst=self.package_folder)\n"
+    )
+    environment = dict(os.environ)
+    run_conan(
+        ["conan", "export", str(source)],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    recipe = native_project / "conanfile.py"
+    recipe.write_text(
+        recipe.read_text() + '    requires = "generator-dependency/1.0"\n'
+    )
+    profile = native_project / "profile"
+    if selection == "profile":
+        text = profile.read_text()
+        assert "tools.build:jobs=1\n" in text
+        profile.write_text(
+            text.replace(
+                "tools.build:jobs=1\n",
+                "tools.build:jobs=1\n"
+                "tools.cmake.cmaketoolchain:generator=Unix Makefiles\n",
+            )
+        )
+    run_conan(
+        [
+            "conan",
+            "lock",
+            "create",
+            str(native_project),
+            "-pr:h",
+            str(profile),
+            "-pr:b",
+            str(profile),
+            "--no-remote",
+            "--lockfile-out",
+            str(native_project / "conan.lock"),
+        ],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    observed = []
+
+    def configure(result, config):
+        graph = json.loads(result.install_graph.read_text())["graph"]["nodes"]
+        dependency = next(
+            node
+            for node in graph.values()
+            if (node.get("ref") or "").startswith("generator-dependency/1.0#")
+        )
+        assert dependency["binary"] == "Build"
+        presets = json.loads(
+            (Path(dependency["package_folder"]) / "CMakePresets.json").read_text()
+        )["configurePresets"]
+        expected = "Unix Makefiles" if selection == "profile" else "Ninja Multi-Config"
+        assert {preset["generator"] for preset in presets} == {expected}
+        consumer = json.loads(
+            (result.toolchain.parent / "CMakePresets.json").read_text()
+        )["configurePresets"]
+        assert {preset["generator"] for preset in consumer} == {"Ninja"}
+        observed.append(result)
+        return {**config, "wheel.cmake": "false"}
+
+    wheel = build.Backend(configure=configure).build_wheel(str(tmp_path / "dist"))
+    assert (tmp_path / "dist" / wheel).is_file()
+    assert len(observed) == 1
+
+
 @pytest.mark.req("SP-ASHIBA-014")
 @pytest.mark.req("SP-ASHIBA-042")
 @pytest.mark.parametrize("hook", ["build_wheel", "build_editable"])
@@ -444,7 +705,12 @@ def test_supplied_toolchain_skips_install_and_remains_after_hook(
     key,
 ):
     """The wrapper can reuse an existing toolchain without additional Conan work."""
-    prepared = build.prepare(build.load_settings(native_project))
+    prepared = build.prepare(
+        replace(
+            build.load_settings(native_project),
+            conf={"&:tools.cmake.cmaketoolchain:generator": "Ninja"},
+        )
+    )
     calls = observe_processes(monkeypatch)
     previous = dict(os.environ)
     with monkeypatch.context() as active:
@@ -982,7 +1248,12 @@ def test_project_toolchain_definition_avoids_second_install(
     monkeypatch,
 ):
     """A project-level toolchain definition is reused without another install."""
-    result = build.prepare(build.load_settings(native_project))
+    result = build.prepare(
+        replace(
+            build.load_settings(native_project),
+            conf={"&:tools.cmake.cmaketoolchain:generator": "Ninja"},
+        )
+    )
     pyproject = native_project / "pyproject.toml"
     pyproject.write_text(
         pyproject.read_text().replace(
@@ -1023,15 +1294,21 @@ def sdist_members(path):
         }
 
 
-@pytest.fixture
-def recipe_project(project, tmp_path):
-    """An archive contains the exact Conan export plus a file Conan does not export."""
-    conan = checked_conan(
+def seed_conan(root):
+    """Check the pinned CLI for the Conan home that holds the recipe export."""
+    return checked_conan(
         "2.34.0",
-        tmp_path / "seed-output",
-        environ={**os.environ, "CONAN_HOME": str(tmp_path / "seed-home")},
+        root / "seed-output",
+        environ={**os.environ, "CONAN_HOME": str(root / "seed-home")},
     )
-    source = tmp_path / "recipes" / "sdk"
+
+
+@pytest.fixture(scope="session")
+def recipe_project_template(tmp_path_factory):
+    """Export a recipe and archive its source once, in the test directory's layout."""
+    root = tmp_path_factory.mktemp("recipe-project")
+    conan = seed_conan(root)
+    source = root / "recipes" / "sdk"
     source.mkdir(parents=True)
     (source / "conanfile.py").write_text(
         "from conan import ConanFile\nclass SDK(ConanFile):\n"
@@ -1048,9 +1325,22 @@ def recipe_project(project, tmp_path):
         for p in folder.rglob("*")
         if p.is_file()
     }
-    archive = tmp_path / "recipes.tgz"
-    with tarfile.open(archive, "w:gz") as destination:
+    with tarfile.open(root / "recipes.tgz", "w:gz") as destination:
         destination.add(source, arcname="recipes/sdk")
+    return root, reference, contents
+
+
+@pytest.fixture
+def recipe_project(recipe_project_template, project, tmp_path):
+    """An archive contains the exact Conan export plus a file Conan does not export.
+
+    The test gets its own copy of the recipe source, the archive and the Conan home
+    with the export; the Conan cache database stores folders relative to the cache.
+    """
+    template, reference, contents = recipe_project_template
+    shutil.copytree(template, tmp_path, symlinks=True, dirs_exist_ok=True)
+    conan = seed_conan(tmp_path)
+    archive = tmp_path / "recipes.tgz"
     (project / "conanfile.py").write_text("# consumer\n")
     (project / "conan.lock").write_text(json.dumps({"requires": [reference]}))
     (project / "profile").write_text("[settings]\n")
@@ -1467,7 +1757,12 @@ def test_cmake_argument_toolchain_is_used_without_another_install(
     form,
 ):
     """CMake arguments reuse the caller's toolchain, including typed/split defines."""
-    prepared = build.prepare(build.load_settings(native_project))
+    prepared = build.prepare(
+        replace(
+            build.load_settings(native_project),
+            conf={"&:tools.cmake.cmaketoolchain:generator": "Ninja"},
+        )
+    )
     # Keep the caller's host tools: a supplied toolchain exempts this build
     # from preparing CMake/Ninja through Conan.
     monkeypatch.setenv("ASHIBA_FIXTURE_ENV", "from-conan")
@@ -1580,11 +1875,15 @@ def test_sdist_rejects_different_locked_references_before_creating_archive(
     "python_project", [True, False], ids=["pyproject", "standalone"]
 )
 def test_hook_and_wheel_command_use_the_same_platform_profiles(
-    native_project, tmp_path, monkeypatch, python_project, capsys, host_executables
+    native_project, tmp_path, monkeypatch, python_project, capsys
 ):
-    """The wheel hook and wheel-purpose command pass the same file-selected profiles."""
-    monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+    """The wheel hook and command select profiles for the actual build platform."""
+    current_platform = {
+        "linux": "linux-x86_64",
+        "win32": "windows-x86_64",
+        "darwin": "macos-aarch64",
+    }[sys.platform]
+    other_platform = "windows-x86_64" if sys.platform == "linux" else "linux-x86_64"
     for name in os.environ:
         if name.startswith("ASHIBA_") and name != "ASHIBA_PACKAGE_STORAGE":
             monkeypatch.delenv(name)
@@ -1605,10 +1904,10 @@ def test_hook_and_wheel_command_use_the_same_platform_profiles(
         (contents + "[tool.ashiba]\n" if python_project else "")
         + inputs
         + (
-            f"[{prefix}platforms.linux-x86_64]\n"
-            f"[{prefix}platforms.windows-x86_64]\n"
-            'host-profile = "./missing-windows-profile"\n'
-            f"[{prefix}purposes.wheel.platforms.linux-x86_64]\n"
+            f"[{prefix}platforms.{current_platform}]\n"
+            f"[{prefix}platforms.{other_platform}]\n"
+            'host-profile = "./missing-other-platform-profile"\n'
+            f"[{prefix}purposes.wheel.platforms.{current_platform}]\n"
             'host-profile = "./wheel-host"\nbuild-profile = "./wheel-build"\n'
         )
     )

@@ -42,7 +42,7 @@ def detected_profile(tmp_path_factory, run_conan):
     return dict(profile["settings"])
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def write_profile(detected_profile):
     """Write a host profile, overriding only the settings needed by the fixture."""
 
@@ -59,7 +59,7 @@ def write_profile(detected_profile):
     return write
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def python_command():
     """Create a Python command discoverable and executable on the running host."""
 

@@ -17,7 +17,7 @@ requirements and put the wrapper on `backend-path`:
 
 ```toml
 [build-system]
-requires = ["ashiba==0.8.0", "conan==2.34.0"]
+requires = ["ashiba==0.9.0", "conan==2.34.0"]
 build-backend = "backend"
 backend-path = ["_build"]
 
@@ -43,12 +43,28 @@ from ashiba.build import (
 )
 ```
 
+A wrapper that defines or assigns hooks one by one must export all eight hooks,
+including `prepare_metadata_for_build_wheel` and
+`prepare_metadata_for_build_editable`. PEP 517 frontends call those hooks only
+when the backend defines them; otherwise they obtain metadata by calling
+`build_wheel` or `build_editable`, which prepares the Conan dependencies and runs
+the full CMake build. Resolving a lockfile (for example, `uv lock`) then builds
+the native code. Wrappers written for ashiba 0.4.x and earlier export six hooks;
+add the two metadata hooks when upgrading to 0.5.0 or later.
+
 The consumer provides its Conan recipe, lockfile, profiles, CMake project, and
 scikit-build-core settings. Use `CMakeToolchain` and `VirtualBuildEnv` generators
 in the Conan consumer. Pin CMake and Ninja through the consumer's Conan tool
 requirements and lockfile; their binaries must already be cached or restored
 unless development mode explicitly allows remote binaries. Tool requirements
 and profiles must also supply them when building dependencies from source.
+
+Wheel and editable builds set the Conan consumer's toolchain and preset generator
+to Ninja, overriding the consumer's profile, recipe, or conf. Windows MSVC profiles
+do not need a generator conf for these builds. Dependencies built from source and
+`ashiba prepare` keep the generators selected by their profiles and recipes.
+If profile conf ordering prevents the Ninja override, the build stops before
+CMake configuration and explains how to correct the host profile's `[conf]`.
 
 Run a normal build frontend such as `uv build` from the consuming project.
 ashiba checks the exact `conan==X.Y.Z` build requirement against the CLI it finds.
@@ -80,7 +96,8 @@ Include `_build/backend.py`, the Conan inputs, and any adjacent C++ sources in
 the consumer's sdist configuration. Paths such as `../cpp` are supported in a
 checkout; when that path is absent in an extracted sdist, ashiba also looks for
 `cpp` inside the project. An explicit CMake toolchain bypasses Conan preparation;
-the caller supplies the corresponding CMake and Ninja environment.
+the caller provides a toolchain compatible with Ninja and the corresponding
+CMake and Ninja environment.
 
 ### Add product-specific preparation inputs and backend settings
 
@@ -620,7 +637,7 @@ their public sources. Check `restore.json` from `fetch` and
 Install the tools for a standalone C++ project, then prepare its `ashiba.toml`:
 
 ```sh
-uv tool install ashiba==0.8.0
+uv tool install ashiba==0.9.0
 uv tool install conan==2.34.0
 ashiba prepare . --purpose cpp --stage all
 ```
@@ -795,14 +812,15 @@ native build fixtures require a C++ compiler on the test host; the development
 environment provides CMake and Ninja.
 
 ```sh
-uv run pytest
+uv run pytest -n 8
 uv run ruff check .
 uv run ruff format --check .
 uv run tach check
 ```
 
-The Tach pytest plugin is disabled; the explicit module boundary test runs
-`tach check`. Declare permitted dependencies and public names in `tach.toml`
+Tests run in parallel with pytest-xdist: choose the `-n` worker count from the
+CPUs you can use, or omit `-n` to run them serially. The Tach pytest plugin is
+disabled; the explicit module boundary test runs `tach check`. Declare permitted dependencies and public names in `tach.toml`
 when adding a product module.
 
 Build the wheel and sdist with `uv build`. Hatchling and hatch-vcs derive the

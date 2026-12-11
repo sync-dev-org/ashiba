@@ -21,6 +21,7 @@ dev = [
     "conan==2.34.0",
     "ninja",
     "pytest",
+    "pytest-xdist>=3.8.0",
     "ruff",
     "tach",
 ]
@@ -37,7 +38,10 @@ include = ["/src", "/tests", "/pyproject.toml", "/README.md", "/LICENSE", "/CHAN
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
-addopts = "--strict-markers -p no:tach"
+# With -n, idle pytest-xdist workers take queued tests from busy ones, so the
+# long parametrized Conan tests do not finish on a few workers at the end.
+# The worker count is chosen by whoever runs the tests.
+addopts = "--strict-markers -p no:tach --dist worksteal"
 markers = ["req(id): adopted specification item verified by the test"]
 
 [tool.ruff]

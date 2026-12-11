@@ -603,16 +603,31 @@ def test_failed_conan_export_records_utf8_despite_the_callers_encoding(
     assert environment == before
 
 
-@pytest.fixture
-def install_graph(tmp_path, environment, run_conan, write_profile):
-    """Export a local graph with cached, host and build-context dependencies."""
-    output = tmp_path / "out"
-    conan = gateway.checked_conan(VERSION, output, environ=environment)
-    profile = tmp_path / "profile"
+def install_graph_arguments(root):
+    """Name the consumer and profile of an install graph directory for Conan."""
+    profile = str(root / "profile")
+    return (
+        str(root / "conanfile.py"),
+        "-pr:h",
+        profile,
+        "-pr:b",
+        profile,
+        "--no-remote",
+    )
+
+
+@pytest.fixture(scope="session")
+def install_graph_template(tmp_path_factory, run_conan, write_profile):
+    """Export a local graph with cached, host and build-context dependencies once."""
+    root = tmp_path_factory.mktemp("install-graph")
+    conan = gateway.checked_conan(
+        VERSION, root / "out", environ={**os.environ, "CONAN_HOME": str(root / "home")}
+    )
+    profile = root / "profile"
     write_profile(profile)
     references = {}
     for name in ("cached", "zeta", "alpha"):
-        folder = tmp_path / name
+        folder = root / name
         folder.mkdir()
         (folder / "conanfile.py").write_text(
             "from conan import ConanFile\nclass Package(ConanFile):\n"
@@ -638,23 +653,20 @@ def install_graph(tmp_path, environment, run_conan, write_profile):
                 text=True,
                 check=True,
             )
-    consumer = tmp_path / "conanfile.py"
-    consumer.write_text(
+    (root / "conanfile.py").write_text(
         "from conan import ConanFile\nclass Consumer(ConanFile):\n"
         "    requires = 'zeta/1.0@team/stable', 'alpha/1.0', 'cached/1.0'\n"
         "    tool_requires = 'zeta/1.0@team/stable'\n"
         "    generators = 'VirtualBuildEnv'\n"
     )
-    graph = (
-        str(consumer),
-        "-pr:h",
-        str(profile),
-        "-pr:b",
-        str(profile),
-        "--no-remote",
-    )
     resolved = run_conan(
-        [conan.executable, "graph", "info", *graph, "--format=json"],
+        [
+            conan.executable,
+            "graph",
+            "info",
+            *install_graph_arguments(root),
+            "--format=json",
+        ],
         env=conan.environment,
         capture_output=True,
         text=True,
@@ -666,7 +678,21 @@ def install_graph(tmp_path, environment, run_conan, write_profile):
         for node in nodes
         if node["name"] in references
     }
-    return conan, graph, output, expected
+    return root, expected
+
+
+@pytest.fixture
+def install_graph(install_graph_template, tmp_path, environment):
+    """Copy the exported graph and its Conan home into the test's directory.
+
+    The Conan cache database stores folders relative to the cache, so the copied
+    home works in the test's directory.
+    """
+    template, expected = install_graph_template
+    shutil.copytree(template, tmp_path, symlinks=True, dirs_exist_ok=True)
+    output = tmp_path / "out"
+    conan = gateway.checked_conan(VERSION, output, environ=environment)
+    return conan, install_graph_arguments(tmp_path), output, expected
 
 
 @pytest.mark.req("SP-ASHIBA-038")

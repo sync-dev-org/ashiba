@@ -71,6 +71,33 @@ def conan_calls(processes, command):
     ]
 
 
+@pytest.mark.req("SP-ASHIBA-050")
+@pytest.mark.parametrize("generator", [None, "Ninja Multi-Config"])
+def test_command_preserves_the_msvc_consumers_generator(project, generator, capsys):
+    """Command preparation preserves MSVC's default and explicit profile generators."""
+    (project / "file-host").write_text(
+        "[settings]\nos=Windows\narch=x86_64\ncompiler=msvc\n"
+        "compiler.version=194\ncompiler.runtime=dynamic\n"
+        "compiler.runtime_type=Release\ncompiler.cppstd=17\nbuild_type=Release\n"
+        + (
+            f"[conf]\ntools.cmake.cmaketoolchain:generator={generator}\n"
+            if generator
+            else ""
+        )
+    )
+    assert cli.main(["prepare", str(project), "--stage", "all", "--offline"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    toolchain = Path(result["toolchain"])
+    presets = json.loads((toolchain.parent / "CMakePresets.json").read_text())[
+        "configurePresets"
+    ]
+    assert {preset["generator"] for preset in presets} == {
+        generator or "Visual Studio 17 2022"
+    }
+    if generator is None:
+        assert 'set(CMAKE_GENERATOR_PLATFORM "x64"' in toolchain.read_text()
+
+
 @pytest.mark.req("SP-ASHIBA-038")
 @pytest.mark.parametrize("stage", ["recipes", "fetch", "install", "all"])
 def test_command_reports_install_graph_and_built_packages(

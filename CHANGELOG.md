@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.9.0
+
+Changes to wheel and editable build preparation. No configuration migration is
+required.
+
+- Use Ninja for the Conan consumer's CMake toolchain and presets during wheel
+  and editable builds, matching the generator passed to CMake even when a
+  profile, recipe, or conf selects another generator. Windows MSVC consumers no
+  longer need a Ninja generator conf in their profiles. Dependency packages and
+  `ashiba prepare` keep their selected generators. If profile conf ordering
+  prevents the consumer override, stop before CMake configuration and explain
+  how to correct the profile.
+
+- Document that a CMake toolchain supplied by the caller, which bypasses Conan
+  preparation, must be compatible with the Ninja generator.
+
+- Explain that a wrapper exporting hooks one by one must include
+  `prepare_metadata_for_build_wheel` and `prepare_metadata_for_build_editable`.
+  Without them, frontends obtain metadata through `build_wheel` or
+  `build_editable`, so resolving a lockfile prepares Conan dependencies and
+  builds the native code. Wrappers written for ashiba 0.4.x and earlier should
+  add the two hooks.
+
 ## 0.8.0
 
 Changes to how development and release installation select binaries. No
