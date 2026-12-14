@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.11.0
+
+- Wheel and editable builds that use Conan preparation now stop before CMake
+  configuration if the effective CMake executable, generator, or
+  `CMAKE_MAKE_PROGRAM` differs from the Conan tools and the Ninja generator
+  selected by ashiba. To migrate, remove the conflicting setting, argument, or
+  environment override identified by the error and let ashiba use Conan's
+  CMake and Ninja.
+
 ## 0.10.1
 
 Changes to the package storage default for a selected Conan home.

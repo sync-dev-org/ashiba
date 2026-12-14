@@ -214,6 +214,45 @@ def native_project(native_project_template, project, tmp_path, monkeypatch):
 
 
 @pytest.fixture
+def prepared_tools(project, tmp_path, monkeypatch, python_command):
+    """Exercise backend settings with real native tools and a prepared environment."""
+    for name in ("conanfile.py", "conan.lock", "profile"):
+        (project / name).touch()
+    storage = tmp_path / "packages"
+    tools = {}
+    for name in ("cmake", "ninja"):
+        executable = shutil.which(name)
+        assert executable, f"the host needs {name} for the native build fixture"
+        tools[name] = python_command(
+            storage,
+            name,
+            "import subprocess, sys\n"
+            f"sys.exit(subprocess.run([{executable!r}, *sys.argv[1:]]).returncode)\n",
+        )
+    (tmp_path / "conan_toolchain.cmake").touch()
+    (tmp_path / "CMakePresets.json").write_text(
+        '{"configurePresets": [{"generator": "Ninja"}]}', encoding="utf-8"
+    )
+
+    def prepare(settings, *, toolchain=None):
+        assert toolchain is None
+        return build.PreparationResult(
+            output=tmp_path,
+            toolchain=tmp_path / "conan_toolchain.cmake",
+            environment={
+                **os.environ,
+                "PATH": str(storage) + os.pathsep + os.environ["PATH"],
+                "ASHIBA_FIXTURE_ENV": "from-conan",
+            },
+            conan_home=tmp_path / "home",
+            package_storage=storage,
+        )
+
+    monkeypatch.setattr(build, "prepare", prepare)
+    return tools
+
+
+@pytest.fixture
 def msvc_profile(native_project):
     """Generate Windows toolchain inputs without compiling for another test host."""
     profile = native_project / "msvc-profile"
@@ -304,6 +343,7 @@ def test_requirements_backend_failure_restores_native_tool_environment(
 @pytest.mark.req("SP-ASHIBA-005")
 @pytest.mark.req("SP-ASHIBA-011")
 @pytest.mark.req("SP-ASHIBA-015")
+@pytest.mark.req("SP-ASHIBA-052")
 @pytest.mark.parametrize("hook", ["build_wheel", "build_editable"])
 def test_native_build_uses_one_install_and_restores_environment(
     native_project,
@@ -337,6 +377,15 @@ def test_native_build_uses_one_install_and_restores_environment(
     assert seen == ["from-conan"]
     assert sum(isinstance(c, list) and c[1:2] == ["install"] for c in calls) == 1
     assert directory.is_dir()
+    cache = (directory / "CMakeCache.txt").read_text(encoding="utf-8")
+    ninja = Path(re.search(r"^CMAKE_MAKE_PROGRAM:[^=]+=(.+)$", cache, re.M)[1])
+    assert ninja.resolve().is_relative_to(tmp_path / "home" / "p")
+    configure = next(
+        command
+        for command in calls
+        if Path(command[0]).stem == "cmake" and str(command[1]).startswith("-S")
+    )
+    assert Path(configure[0]).resolve().is_relative_to(tmp_path / "home" / "p")
     assert list((tmp_path / "output").rglob("conan_toolchain.cmake"))
     with zipfile.ZipFile(tmp_path / "dist" / result) as wheel:
         assert any(n.endswith("/METADATA") for n in wheel.namelist())
@@ -353,6 +402,197 @@ def test_native_build_uses_one_install_and_restores_environment(
             assert any(n.endswith(suffix) for n in wheel.namelist())
     assert_environment_restored(previous)
     assert not (native_project / "CMakeUserPresets.json").exists()
+
+
+@pytest.mark.req("SP-ASHIBA-052")
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.parametrize(
+    "hook,source,setting",
+    [
+        ("build_wheel", "define", "cmake.define"),
+        ("build_editable", "alias", "cmake.define"),
+        ("build_wheel", "split_arg", "-D"),
+        ("build_editable", "env_arg", "CMAKE_ARGS"),
+        ("build_wheel", "skbuild_args", "SKBUILD_CMAKE_ARGS"),
+        ("build_editable", "skbuild_define", "SKBUILD_CMAKE_DEFINE"),
+        ("build_wheel", "project_args", "cmake.args"),
+        ("build_editable", "project_env", "CMAKE_ARGS"),
+        ("build_wheel", "wrapper", "cmake.define"),
+        ("build_editable", "wrapper_typed", "cmake.define.CMAKE_MAKE_PROGRAM:FILEPATH"),
+    ],
+)
+def test_build_rejects_an_effective_ninja_override_before_configure(
+    prepared_tools, project, tmp_path, monkeypatch, hook, source, setting
+):
+    """An effective external Ninja is rejected with the input to correct."""
+    outside = shutil.which("ninja")
+    define = f"CMAKE_MAKE_PROGRAM={outside}"
+    typed = f"CMAKE_MAKE_PROGRAM:FILEPATH={outside}"
+    config = {}
+    if source == "define":
+        config["cmake.define.CMAKE_MAKE_PROGRAM"] = outside
+    elif source == "alias":
+        config["skbuild.cmake.define.CMAKE_MAKE_PROGRAM"] = outside
+    elif source == "split_arg":
+        config["cmake.args"] = ["-D", typed]
+    elif source == "env_arg":
+        monkeypatch.setenv("CMAKE_ARGS", shlex.join(["-D", typed]))
+    elif source == "skbuild_args":
+        monkeypatch.setenv("SKBUILD_CMAKE_ARGS", f"-D{define}")
+    elif source == "skbuild_define":
+        monkeypatch.setenv("SKBUILD_CMAKE_DEFINE", define)
+    elif source == "project_args":
+        with (project / "pyproject.toml").open("a", encoding="utf-8") as stream:
+            stream.write(
+                f"\n[tool.scikit-build.cmake]\nargs = {json.dumps(['-D', typed])}\n"
+            )
+    elif source == "project_env":
+        monkeypatch.setenv(
+            "CMAKE_ARGS",
+            shlex.join([f"-DCMAKE_MAKE_PROGRAM={prepared_tools['ninja']}"]),
+        )
+        monkeypatch.setenv("EXTRA_CMAKE_ARGS", shlex.join(["-D", typed]))
+        with (project / "pyproject.toml").open("a", encoding="utf-8") as stream:
+            stream.write(
+                "\n[tool.scikit-build.env]\n"
+                'CMAKE_ARGS = { env = "EXTRA_CMAKE_ARGS", force = true }\n'
+            )
+
+    def configure(result, config):
+        if source == "wrapper":
+            return {**config, "cmake.define.CMAKE_MAKE_PROGRAM": outside}
+        if source == "wrapper_typed":
+            return {**config, "cmake.define.CMAKE_MAKE_PROGRAM:FILEPATH": outside}
+        return config
+
+    backend = build.Backend(configure=configure)
+    calls = observe_processes(monkeypatch)
+    previous = dict(os.environ)
+    original_config = dict(config)
+    with pytest.raises(AshibaError) as caught:
+        getattr(backend, hook)(str(tmp_path / "dist"), config)
+    assert repr(outside) in caught.value.reason
+    assert "CMAKE_MAKE_PROGRAM" in caught.value.reason
+    assert setting in caught.value.next_action
+    assert "remove" in caught.value.next_action
+    assert calls == []
+    assert config == original_config
+    assert_environment_restored(previous)
+
+
+@pytest.mark.req("SP-ASHIBA-052")
+@pytest.mark.req("SP-ASHIBA-050")
+@pytest.mark.parametrize(
+    "hook,source,setting",
+    [
+        ("build_wheel", "split_arg", "-G"),
+        ("build_editable", "env_arg", "CMAKE_ARGS"),
+        ("build_wheel", "typed_define", "-D"),
+        ("build_wheel", "arg_define_conflict", "-D"),
+        ("build_editable", "define", "cmake.define"),
+        ("build_wheel", "wrapper_generator", "CMAKE_GENERATOR"),
+        ("build_editable", "wrapper_executable", "CMAKE_EXECUTABLE"),
+    ],
+)
+def test_build_rejects_an_effective_cmake_or_generator_override_before_configure(
+    prepared_tools, tmp_path, monkeypatch, hook, source, setting
+):
+    """Wrapper and CMake argument overrides cannot change the native selection."""
+    generator = "Ninja Multi-Config"
+    executable = shutil.which("cmake")
+    config = {}
+    if source == "split_arg":
+        config["cmake.args"] = ["-G", generator]
+    elif source == "env_arg":
+        monkeypatch.setenv("CMAKE_ARGS", shlex.join([f"-G{generator}"]))
+    elif source == "typed_define":
+        config["cmake.args"] = [f"-DCMAKE_GENERATOR:STRING={generator}"]
+    elif source == "arg_define_conflict":
+        config["cmake.args"] = ["-GNinja", f"-DCMAKE_GENERATOR:STRING={generator}"]
+    elif source == "define":
+        config["cmake.define.CMAKE_GENERATOR"] = generator
+
+    def configure(result, config):
+        if source == "wrapper_generator":
+            os.environ["CMAKE_GENERATOR"] = generator
+        elif source == "wrapper_executable":
+            os.environ["CMAKE_EXECUTABLE"] = executable
+        return config
+
+    calls = observe_processes(monkeypatch)
+    previous = dict(os.environ)
+    backend = build.Backend(configure=configure)
+    with pytest.raises(AshibaError) as caught:
+        getattr(backend, hook)(str(tmp_path / "dist"), config)
+    assert repr(executable if source == "wrapper_executable" else generator) in (
+        caught.value.reason
+    )
+    assert setting in caught.value.next_action
+    assert "remove" in caught.value.next_action
+    assert calls == []
+    assert_environment_restored(previous)
+
+
+@pytest.mark.req("SP-ASHIBA-052")
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.parametrize("pattern", ["CMAKE_MAKE_PROGRAM", "CMAKE_?AKE_*"])
+def test_build_rejects_a_final_argument_that_unsets_the_make_program(
+    prepared_tools, tmp_path, monkeypatch, pattern
+):
+    """A final cache removal stops before CMake can select a different tool."""
+    monkeypatch.setenv("CMAKE_ARGS", shlex.join([f"-U{pattern}"]))
+    calls = observe_processes(monkeypatch)
+    with pytest.raises(AshibaError) as caught:
+        build.build_editable(str(tmp_path / "dist"))
+    assert "CMAKE_MAKE_PROGRAM" in caught.value.reason
+    assert "-U" in caught.value.next_action
+    assert pattern in caught.value.next_action
+    assert "CMAKE_ARGS" in caught.value.next_action
+    assert "remove" in caught.value.next_action
+    assert calls == []
+
+
+@pytest.mark.req("SP-ASHIBA-052")
+@pytest.mark.req("SP-ASHIBA-013")
+@pytest.mark.req("SP-ASHIBA-032")
+@pytest.mark.parametrize("selection", ["matching_path", "matching_name", "later_args"])
+def test_build_keeps_conan_tools_when_the_effective_settings_match(
+    prepared_tools, tmp_path, monkeypatch, selection
+):
+    """A matching path or a later matching argument reaches real CMake."""
+    ninja = prepared_tools["ninja"]
+    directory = tmp_path / "native"
+    config = {"build-dir": str(directory)}
+    if selection == "matching_path":
+        config["skbuild.cmake.define.CMAKE_MAKE_PROGRAM"] = str(
+            ninja.parent / ".." / ninja.parent.name / ninja.name
+        )
+    elif selection == "matching_name":
+        config["cmake.define.CMAKE_MAKE_PROGRAM"] = ninja.name
+    else:
+        config["cmake.define.CMAKE_MAKE_PROGRAM"] = shutil.which("ninja")
+        config["cmake.args"] = ["-G", "Ninja Multi-Config", "-U", "CMAKE_MAKE_PROGRAM"]
+        monkeypatch.setenv(
+            "CMAKE_ARGS",
+            shlex.join(["-GNinja", "-D", f"CMAKE_MAKE_PROGRAM:FILEPATH={ninja}"]),
+        )
+
+    calls = observe_processes(monkeypatch)
+    wheel = build.build_wheel(str(tmp_path / "dist"), config)
+    assert (tmp_path / "dist" / wheel).is_file()
+    cache = (directory / "CMakeCache.txt").read_text(encoding="utf-8")
+    assert "CMAKE_GENERATOR:INTERNAL=Ninja\n" in cache
+    cached_ninja = Path(re.search(r"^CMAKE_MAKE_PROGRAM:[^=]+=(.+)$", cache, re.M)[1])
+    if selection == "matching_name":
+        assert cached_ninja == Path(ninja.name)
+    else:
+        assert cached_ninja.samefile(ninja)
+    configure = next(
+        command
+        for command in calls
+        if Path(command[0]).stem == "cmake" and str(command[1]).startswith("-S")
+    )
+    assert Path(configure[0]).samefile(prepared_tools["cmake"])
 
 
 @pytest.mark.req("SP-ASHIBA-050")
@@ -713,6 +953,8 @@ def test_supplied_toolchain_skips_install_and_remains_after_hook(
     )
     calls = observe_processes(monkeypatch)
     previous = dict(os.environ)
+    external_ninja = shutil.which("ninja")
+    directory = tmp_path / "native"
     with monkeypatch.context() as active:
         for name in set(os.environ) - prepared.environment.keys():
             active.delenv(name)
@@ -720,10 +962,17 @@ def test_supplied_toolchain_skips_install_and_remains_after_hook(
             active.setenv(name, value)
         result = build.build_wheel(
             str(tmp_path / "dist"),
-            {key: str(prepared.toolchain)},
+            {
+                key: str(prepared.toolchain),
+                "build-dir": str(directory),
+                "cmake.define.CMAKE_MAKE_PROGRAM": external_ninja,
+            },
         )
     assert (tmp_path / "dist" / result).is_file()
     assert prepared.toolchain.is_file()
+    cache = (directory / "CMakeCache.txt").read_text(encoding="utf-8")
+    ninja = Path(re.search(r"^CMAKE_MAKE_PROGRAM:[^=]+=(.+)$", cache, re.M)[1])
+    assert ninja.samefile(external_ninja)
     assert not any(isinstance(c, list) and Path(c[0]).stem == "conan" for c in calls)
     assert_environment_restored(previous)
 

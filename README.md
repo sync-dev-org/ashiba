@@ -17,7 +17,7 @@ requirements and put the wrapper on `backend-path`:
 
 ```toml
 [build-system]
-requires = ["ashiba==0.10.1", "conan==2.34.0"]
+requires = ["ashiba==0.11.0", "conan==2.34.0"]
 build-backend = "backend"
 backend-path = ["_build"]
 
@@ -65,6 +65,18 @@ do not need a generator conf for these builds. Dependencies built from source an
 `ashiba prepare` keep the generators selected by their profiles and recipes.
 If profile conf ordering prevents the Ninja override, the build stops before
 CMake configuration and explains how to correct the host profile's `[conf]`.
+
+When ashiba prepares dependencies, it checks the effective CMake executable,
+generator, and `CMAKE_MAKE_PROGRAM` after the wrapper's `configure` callback
+and before calling scikit-build-core. If an option selects a different CMake or
+Ninja executable, or a generator other than Ninja, remove the conflicting
+setting, argument, or environment override named in the error. Settings that
+resolve to the same executable and generator are accepted. This check covers
+ashiba's initial handoff to scikit-build-core. The backend handles its own
+`if.failed` retries. If `-U` removes `CMAKE_MAKE_PROGRAM`, remove that argument
+or follow it with a `-D` that points to Conan's Ninja. The check uses the
+settings and environment at handoff, before CMake performs its own Ninja
+search or reads an existing build cache.
 
 Run a normal build frontend such as `uv build` from the consuming project.
 ashiba checks the exact `conan==X.Y.Z` build requirement against the CLI it finds.
@@ -640,7 +652,7 @@ their public sources. Check `restore.json` from `fetch` and
 Install the tools for a standalone C++ project, then prepare its `ashiba.toml`:
 
 ```sh
-uv tool install ashiba==0.10.1
+uv tool install ashiba==0.11.0
 uv tool install conan==2.34.0
 ashiba prepare . --purpose cpp --stage all
 ```

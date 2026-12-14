@@ -9,8 +9,10 @@ import tomllib
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
+from fnmatch import fnmatchcase
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Literal
 
 from ashiba.errors import AshibaError
 from ashiba.preparation import (
@@ -110,6 +112,129 @@ def _check_generator(toolchain: Path, host_profile: str) -> None:
             f"&:tools.cmake.cmaketoolchain:generator={_CMAKE_GENERATOR}; "
             "place the &: generator conf after broader generator conf entries",
         )
+
+
+def _same_tool(command: str, expected: str, environment: Mapping[str, str]) -> bool:
+    if not command:
+        return False
+    try:
+        executable = shutil.which(command, path=environment.get("PATH", os.defpath))
+        return executable is not None and Path(executable).samefile(expected)
+    except (OSError, ValueError):
+        return False
+
+
+def _native_tool_conflict(
+    name: str, value: str, expected: str, source: str
+) -> AshibaError:
+    return AshibaError(
+        "check native build tools",
+        f"{name} selects {value!r}, expected {expected!r}",
+        f"remove the conflicting override in {source} or set {name} to {expected!r}",
+    )
+
+
+def _check_native_tools(
+    config: dict[str, str | list[str]],
+    state: Literal["wheel", "editable"],
+    cmake: str,
+    ninja: str,
+) -> None:
+    from scikit_build_core.builder.builder import (
+        get_cmake_args_from_settings,
+        set_environment_from_settings,
+    )
+    from scikit_build_core.builder.cmake_args import iter_cmake_defines
+    from scikit_build_core.settings.skbuild_read_settings import SettingsReader
+
+    settings = SettingsReader.from_file("pyproject.toml", config, state=state).settings
+    if not settings.wheel.cmake:
+        return
+
+    # scikit-build-core selects CMake in the process environment. The env
+    # table applies only to the subsequent native subprocesses and their args.
+    environment = dict(os.environ)
+    set_environment_from_settings(environment, settings)
+    cmake_command = os.environ.get("CMAKE_EXECUTABLE", "")
+    if cmake_command:
+        cmake_command = str(Path(cmake_command))
+    if not (
+        _same_tool(cmake_command, cmake, os.environ)
+        and _same_tool(cmake_command, cmake, environment)
+    ):
+        raise _native_tool_conflict(
+            "CMAKE_EXECUTABLE", cmake_command, cmake, "CMAKE_EXECUTABLE"
+        )
+
+    make_program = "CMAKE_MAKE_PROGRAM"
+    generator_name = "CMAKE_GENERATOR"
+    definitions = {}
+    for key, value in settings.cmake.define.items():
+        name = key.partition(":")[0]
+        if name in (make_program, generator_name):
+            definitions[name] = (
+                str(value),
+                f"cmake.define.{key} or SKBUILD_CMAKE_DEFINE",
+            )
+    args = get_cmake_args_from_settings(settings, environment)
+    cli_defines = {define.start: define for define in iter_cmake_defines(args)}
+    config_args = (
+        "SKBUILD_CMAKE_ARGS" if os.environ.get("SKBUILD_CMAKE_ARGS") else "cmake.args"
+    )
+    env_args = (
+        "[tool.scikit-build.env].CMAKE_ARGS"
+        if environment.get("CMAKE_ARGS") != os.environ.get("CMAKE_ARGS")
+        else "CMAKE_ARGS"
+    )
+    generator_arg = None
+    cleared_make_program = None
+    tokens = iter(enumerate(args))
+    for index, arg in tokens:
+        source = config_args if index < len(settings.cmake.args) else env_args
+        if (define := cli_defines.get(index)) is not None:
+            if define.name in (make_program, generator_name):
+                definitions[define.name] = (define.value, f"-D in {source}")
+            if define.stop == index + 2:
+                next(tokens)
+        elif arg.startswith("-G"):
+            value = arg[2:].lstrip() if arg != "-G" else next(tokens, (index, ""))[1]
+            generator_arg = (value, f"-G in {source}")
+        elif arg.startswith("-U"):
+            pattern = arg[2:].lstrip() if arg != "-U" else next(tokens, (index, ""))[1]
+            if fnmatchcase(make_program, pattern):
+                definitions.pop(make_program, None)
+                cleared_make_program = f"-U {pattern!r} in {source}"
+            if fnmatchcase(generator_name, pattern):
+                definitions.pop(generator_name, None)
+
+    # CMake applies -G over the environment, but also checks an explicit
+    # CMAKE_GENERATOR definition against -G as a cache entry.
+    generator_define = definitions.get(generator_name)
+    if generator_arg is None and generator_define is None:
+        source = (
+            "[tool.scikit-build.env].CMAKE_GENERATOR"
+            if environment.get(generator_name) != os.environ.get(generator_name)
+            else generator_name
+        )
+        generator_arg = (environment.get(generator_name, ""), source)
+    for value, source in filter(None, (generator_arg, generator_define)):
+        if value != _CMAKE_GENERATOR:
+            raise _native_tool_conflict(generator_name, value, _CMAKE_GENERATOR, source)
+
+    if make_program in definitions:
+        value, source = definitions[make_program]
+        if not _same_tool(value, ninja, environment):
+            raise _native_tool_conflict(make_program, value, ninja, source)
+    elif cleared_make_program is not None:
+        raise AshibaError(
+            "check native build tools",
+            f"{cleared_make_program} removes {make_program}",
+            f"remove {cleared_make_program} or follow it with -D{make_program}={ninja}",
+        )
+    else:
+        # A wrapper may replace the entire config. Keep the Conan default
+        # when the replacement has no effective make program of its own.
+        config[f"cmake.define.{make_program}"] = ninja
 
 
 class Backend:
@@ -225,10 +350,9 @@ class Backend:
             from scikit_build_core.builder.cmake_args import iter_cmake_defines
             from scikit_build_core.settings.skbuild_read_settings import SettingsReader
 
+            state = "wheel" if hook == "build_wheel" else "editable"
             native = SettingsReader.from_file(
-                "pyproject.toml",
-                config,
-                state="wheel" if hook == "build_wheel" else "editable",
+                "pyproject.toml", config, state=state
             ).settings
             supplied = (
                 native.cmake.define.get("CMAKE_TOOLCHAIN_FILE")
@@ -302,6 +426,8 @@ class Backend:
                     )
                     if self.configure is not None:
                         config = _config(self.configure(result, config))
+                    if not supplied:
+                        _check_native_tools(config, state, cmake, ninja)
                     return getattr(delegate, hook)(
                         str(wheel_directory),
                         config_settings=config,
