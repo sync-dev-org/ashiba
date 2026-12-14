@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.12.0
+
+- Extracted Python sdists now resolve `[tool.ashiba]` Conan input paths that
+  start with `..` only within the sdist. If an input is missing, ashiba stops
+  and reports the setting and the path it checked. To migrate from external
+  inputs, include them in the sdist at the paths with the leading `..`
+  components removed. For example, bundle `../cpp/conan.lock` at
+  `cpp/conan.lock`.
+
 ## 0.11.0
 
 - Wheel and editable builds that use Conan preparation now stop before CMake

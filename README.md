@@ -17,7 +17,7 @@ requirements and put the wrapper on `backend-path`:
 
 ```toml
 [build-system]
-requires = ["ashiba==0.11.0", "conan==2.34.0"]
+requires = ["ashiba==0.12.0", "conan==2.34.0"]
 build-backend = "backend"
 backend-path = ["_build"]
 
@@ -105,11 +105,9 @@ scikit-build-core omits those hooks because a failed native build may change
 the metadata. ashiba reports the reason and next action without starting a build.
 
 Include `_build/backend.py`, the Conan inputs, and any adjacent C++ sources in
-the consumer's sdist configuration. Paths such as `../cpp` are supported in a
-checkout; when that path is absent in an extracted sdist, ashiba also looks for
-`cpp` inside the project. An explicit CMake toolchain bypasses Conan preparation;
-the caller provides a toolchain compatible with Ninja and the corresponding
-CMake and Ninja environment.
+the consumer's sdist configuration. An explicit CMake toolchain bypasses Conan
+preparation. The caller provides a toolchain compatible with Ninja and the
+corresponding CMake and Ninja environment.
 
 ### Add product-specific preparation inputs and backend settings
 
@@ -378,6 +376,13 @@ are relative to the configuration file's directory. Profile values containing
 `/`, `\`, or a leading `.` are file paths; other values name Conan profiles.
 Consumer, lockfile, profile files, and baseline files must exist. Output and
 cache directories are created during preparation, not while reading settings.
+
+In an extracted Python sdist, ashiba removes leading `..` components from
+`[tool.ashiba]` paths for the consumer, lockfile, host and build profile files,
+and `recipes` and `binaries` declaration files. For example, an adjacent
+`../cpp/conan.lock` in a checkout must be included at `cpp/conan.lock` in the
+sdist. ashiba resolves these paths only within the sdist and stops with the
+setting name and expected path if an input is missing.
 
 | Key | Meaning |
 | --- | --- |
@@ -652,7 +657,7 @@ their public sources. Check `restore.json` from `fetch` and
 Install the tools for a standalone C++ project, then prepare its `ashiba.toml`:
 
 ```sh
-uv tool install ashiba==0.11.0
+uv tool install ashiba==0.12.0
 uv tool install conan==2.34.0
 ashiba prepare . --purpose cpp --stage all
 ```

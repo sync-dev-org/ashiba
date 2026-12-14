@@ -139,28 +139,52 @@ def load_settings(
     version = _conan_version(document, values, is_python)
 
     environment = os.environ if environ is None else environ
+    runtime_values = {}
     for key in _BUILD_CHOICES:
         name = "ASHIBA_" + key.upper().replace("-", "_")
         if name in environment:
-            values[key] = environment[name]
+            runtime_values[key] = environment[name]
     if overrides is not None:
         _known_keys(overrides, set(_BUILD_CHOICES))
-        values.update(overrides)
-    values.setdefault("build-profile", values.get("host-profile"))
+        runtime_values.update(overrides)
+    values.update(runtime_values)
+    build_profile_key = "build-profile" if "build-profile" in values else "host-profile"
 
     root = file.parent
-    recipes = _recipes(values.get("recipes"), root)
-    binaries = _binaries(values.get("binaries"), root)
+    from_sdist = _is_extracted_sdist(file)
+    recipes = _recipes(values.get("recipes"), root, from_sdist=from_sdist)
+    binaries = _binaries(values.get("binaries"), root, from_sdist=from_sdist)
     return Settings(
         config_file=file,
         purpose=purpose,
         conan_version=version,
-        consumer=_path(_text(values, "consumer"), root, "consumer", required=True),
-        lockfile=_path(
-            _text(values, "lockfile"), root, "lockfile", required=True, kind="file"
+        consumer=_path(
+            _text(values, "consumer"),
+            root,
+            "consumer",
+            required=True,
+            from_sdist=from_sdist,
         ),
-        host_profile=_profile(_text(values, "host-profile"), root, "host-profile"),
-        build_profile=_profile(_text(values, "build-profile"), root, "build-profile"),
+        lockfile=_path(
+            _text(values, "lockfile"),
+            root,
+            "lockfile",
+            required=True,
+            kind="file",
+            from_sdist=from_sdist,
+        ),
+        host_profile=_profile(
+            _text(values, "host-profile"),
+            root,
+            "host-profile",
+            from_sdist=from_sdist and "host-profile" not in runtime_values,
+        ),
+        build_profile=_profile(
+            _text(values, build_profile_key),
+            root,
+            "build-profile",
+            from_sdist=from_sdist and build_profile_key not in runtime_values,
+        ),
         options=_conan_values(values.get("options", {}), "options"),
         conf=_conan_values(values.get("conf", {}), "conf"),
         recipes=recipes,
@@ -187,8 +211,14 @@ def load_sdist_settings(project: str | Path) -> Settings | None:
     values = _project_values(file, document, "wheel")
     if values.get("recipes") is None:
         return None
-    declaration, _ = _declaration(values["recipes"], file.parent, "recipes")
+    declaration, _ = _declaration(
+        values["recipes"], file.parent, "recipes", from_sdist=_is_extracted_sdist(file)
+    )
     return load_settings(file) if _include_sdist(declaration) else None
+
+
+def _is_extracted_sdist(file: Path) -> bool:
+    return file.name == "pyproject.toml" and (file.parent / "PKG-INFO").is_file()
 
 
 def _project_values(file: Path, document: dict, purpose: str) -> dict:
@@ -400,23 +430,35 @@ def _path(
     *,
     required: bool = False,
     kind: str | None = None,
+    from_sdist: bool = False,
 ) -> Path:
     try:
         relative = Path(value)
-        resolved = (root / relative).resolve()
-        # sdist places adjacent source trees inside the Python project. Prefer the
-        # declared checkout path, then remove its leading parent components.
-        if required and not _exists(resolved) and relative.parts[:1] == ("..",):
-            parts = list(relative.parts)
-            while parts and parts[0] == "..":
-                parts.pop(0)
-            bundled = root.joinpath(*parts).resolve()
-            if _exists(bundled):
-                resolved = bundled
+        parts = relative.parts
+        bundled = None
+        if required and parts[:1] == ("..",):
+            while parts[:1] == ("..",):
+                parts = parts[1:]
+            bundled = root.joinpath(*parts)
+        if from_sdist and bundled is not None:
+            resolved = bundled.resolve()
+            if not resolved.is_relative_to(root):
+                _fail(
+                    f"{key} path leaves the sdist: {bundled}",
+                    "include the input in the sdist",
+                )
+        else:
+            resolved = (root / relative).resolve()
+            if bundled is not None and not _exists(resolved):
+                fallback = bundled.resolve()
+                if _exists(fallback):
+                    resolved = fallback
         if required and not _exists(resolved):
             _fail(
                 f"{key} path does not exist: {resolved}",
-                "provide the file at the declared path",
+                "include the input in the sdist"
+                if from_sdist and bundled is not None
+                else "provide the file at the declared path",
             )
         if _exists(resolved) and (
             (kind == "file" and not resolved.is_file())
@@ -441,9 +483,11 @@ def _path(
         ) from error
 
 
-def _profile(value: str, root: Path, key: str) -> str:
+def _profile(value: str, root: Path, key: str, *, from_sdist: bool) -> str:
     if "/" in value or "\\" in value or value.startswith("."):
-        return str(_path(value, root, key, required=True, kind="file"))
+        return str(
+            _path(value, root, key, required=True, kind="file", from_sdist=from_sdist)
+        )
     return value
 
 
@@ -457,17 +501,21 @@ def _conan_values(value: object, key: str) -> Mapping[str, str]:
     return MappingProxyType(result)
 
 
-def _declaration(value: object, root: Path, key: str) -> tuple[dict, Path]:
+def _declaration(
+    value: object, root: Path, key: str, *, from_sdist: bool
+) -> tuple[dict, Path]:
     if isinstance(value, str):
-        file = _path(value, root, key, required=True, kind="file")
+        file = _path(
+            value, root, key, required=True, kind="file", from_sdist=from_sdist
+        )
         return _read_document(file), file.parent
     return _table(value, key), root
 
 
-def _recipes(value: object, root: Path) -> RecipeArchive | None:
+def _recipes(value: object, root: Path, *, from_sdist: bool) -> RecipeArchive | None:
     if value is None:
         return None
-    declaration, base = _declaration(value, root, "recipes")
+    declaration, base = _declaration(value, root, "recipes", from_sdist=from_sdist)
     _known_keys(declaration, {"location", "sha256", "names", "include-sdist"})
     location = _text(declaration, "location")
     checksum = _text(declaration, "sha256")
@@ -510,10 +558,10 @@ def _include_sdist(declaration: dict) -> bool:
     return value
 
 
-def _binaries(value: object, root: Path) -> BinaryRestore | None:
+def _binaries(value: object, root: Path, *, from_sdist: bool) -> BinaryRestore | None:
     if value is None:
         return None
-    declaration, _ = _declaration(value, root, "binaries")
+    declaration, _ = _declaration(value, root, "binaries", from_sdist=from_sdist)
     _known_keys(
         declaration, {"repository", "catalog-tag", "tool-commit", "catalog-sha256"}
     )

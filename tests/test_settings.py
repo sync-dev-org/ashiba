@@ -470,6 +470,192 @@ def test_finds_sibling_sources_and_sources_inside_an_sdist_without_writing(
     assert not settings.output.exists()
 
 
+def write_adjacent_project(project, *, python=True):
+    """Declare Conan inputs in a source tree beside the project."""
+    config = write_project(
+        project,
+        python=python,
+        extra=(
+            'recipes = "../cpp/declarations/recipes.json"\n'
+            'binaries = "../cpp/declarations/binaries.json"\n'
+        ),
+    )
+    config.write_text(
+        config.read_text()
+        .replace('consumer = "conanfile.py"', 'consumer = "../cpp"')
+        .replace('lockfile = "conan.lock"', 'lockfile = "../cpp/conan.lock"')
+        .replace('"profiles/', '"../cpp/profiles/')
+    )
+    return config
+
+
+def write_adjacent_inputs(source, *, catalog_tag="bundled", include_sdist=True):
+    """Give the tree its own profiles, lockfile, and archive declarations."""
+    for name in ("conan.lock", "profiles/host", "profiles/build", "recipes.tgz"):
+        path = source / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("fixture input")
+    declarations = source / "declarations"
+    declarations.mkdir()
+    (declarations / "recipes.json").write_text(
+        json.dumps(
+            {
+                "location": "../recipes.tgz",
+                "sha256": "a" * 64,
+                "names": ["sdk"],
+                "include-sdist": include_sdist,
+            }
+        )
+    )
+    (declarations / "binaries.json").write_text(
+        json.dumps(
+            {
+                "repository": "example/deps",
+                "catalog-tag": catalog_tag,
+                "tool-commit": "abc",
+                "catalog-sha256": "b" * 64,
+            }
+        )
+    )
+
+
+def assert_adjacent_inputs(settings, source, catalog_tag):
+    assert settings.consumer == source
+    assert settings.lockfile == source / "conan.lock"
+    assert settings.host_profile == str(source / "profiles/host")
+    assert settings.build_profile == str(source / "profiles/build")
+    assert settings.recipes.location == source / "recipes.tgz"
+    assert settings.binaries.catalog_tag == catalog_tag
+
+
+@pytest.mark.req("SP-ASHIBA-053")
+@pytest.mark.req("SP-ASHIBA-034")
+@pytest.mark.parametrize("neighbor", ["absent", "empty", "matching", "lock-directory"])
+def test_extracted_sdist_uses_its_bundled_inputs_regardless_of_parent(
+    tmp_path, neighbor
+):
+    """The parent directory cannot change which Conan inputs the sdist reads."""
+    project = tmp_path / "python"
+    write_adjacent_project(project)
+    (project / "PKG-INFO").touch()
+    write_adjacent_inputs(project / "cpp")
+    outside = tmp_path / "cpp"
+    if neighbor == "empty":
+        outside.mkdir()
+    elif neighbor == "matching":
+        write_adjacent_inputs(outside, catalog_tag="neighbor")
+    elif neighbor == "lock-directory":
+        (outside / "conan.lock").mkdir(parents=True)
+
+    assert_adjacent_inputs(
+        load_settings(project, environ={}), project / "cpp", "bundled"
+    )
+
+
+@pytest.mark.req("SP-ASHIBA-053")
+@pytest.mark.req("SP-ASHIBA-012")
+def test_extracted_sdist_reports_a_missing_bundled_input_even_if_the_parent_has_it(
+    tmp_path,
+):
+    """A missing bundled profile names the setting and its expected sdist path."""
+    project = tmp_path / "python"
+    write_adjacent_project(project)
+    (project / "PKG-INFO").touch()
+    write_adjacent_inputs(project / "cpp")
+    write_adjacent_inputs(tmp_path / "cpp")
+    missing = project / "cpp/profiles/host"
+    missing.unlink()
+
+    with pytest.raises(SettingsError) as caught:
+        load_settings(project, environ={})
+    assert "host-profile" in caught.value.reason
+    assert str(missing) in caught.value.reason
+
+
+@pytest.mark.req("SP-ASHIBA-053")
+def test_extracted_sdist_rejects_a_bundled_path_that_resolves_outside(tmp_path):
+    """An embedded parent component cannot make the bundled path leave the sdist."""
+    project = tmp_path / "python"
+    config = write_adjacent_project(project)
+    (project / "PKG-INFO").touch()
+    write_adjacent_inputs(project / "cpp")
+    write_adjacent_inputs(tmp_path / "cpp")
+    bundled = project / "cpp/../../cpp/conan.lock"
+    declare_path(config, "lockfile", "../cpp/../../cpp/conan.lock")
+
+    with pytest.raises(SettingsError) as caught:
+        load_settings(project, environ={})
+    assert "lockfile" in caught.value.reason
+    assert str(bundled) in caught.value.reason
+
+
+@pytest.mark.req("SP-ASHIBA-053")
+@pytest.mark.req("SP-ASHIBA-018")
+def test_recipe_inclusion_in_an_extracted_sdist_reads_the_bundled_declaration(
+    tmp_path,
+):
+    """A neighboring declaration cannot disable recipe inclusion for the sdist."""
+    project = tmp_path / "python"
+    config = write_adjacent_project(project)
+    (project / "PKG-INFO").touch()
+    write_adjacent_inputs(project / "cpp")
+    write_adjacent_inputs(tmp_path / "cpp", catalog_tag="neighbor", include_sdist=False)
+
+    settings = load_sdist_settings(config)
+    assert settings is not None
+    assert settings.recipes.include_sdist
+    assert settings.recipes.location == project / "cpp/recipes.tgz"
+
+
+@pytest.mark.req("SP-ASHIBA-053")
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-042")
+@pytest.mark.parametrize("source", ["environment", "argument"])
+@pytest.mark.parametrize("build_profile", ["named", "inherited"])
+def test_extracted_sdist_preserves_profile_overrides_and_names(
+    tmp_path, source, build_profile
+):
+    """Runtime profile paths, profile names, and host inheritance keep their meaning."""
+    project = tmp_path / "python"
+    config = write_adjacent_project(project)
+    (project / "PKG-INFO").touch()
+    write_adjacent_inputs(project / "cpp")
+    outside = tmp_path / "cpp"
+    write_adjacent_inputs(outside)
+    config.write_text(
+        config.read_text().replace(
+            'build-profile = "../cpp/profiles/build"\n',
+            'build-profile = "named"\n' if build_profile == "named" else "",
+        )
+    )
+    env = {"ASHIBA_HOST_PROFILE": "../cpp/profiles/host"}
+    overrides = {}
+    if source == "argument":
+        env["ASHIBA_HOST_PROFILE"] = "environment-profile"
+        overrides["host-profile"] = "../cpp/profiles/host"
+
+    settings = load_settings(project, environ=env, overrides=overrides)
+    host = str(outside / "profiles/host")
+    assert settings.host_profile == host
+    assert settings.build_profile == (host if build_profile == "inherited" else "named")
+    assert settings.consumer == project / "cpp"
+
+
+@pytest.mark.req("SP-ASHIBA-034")
+@pytest.mark.parametrize("python", [True, False], ids=["checkout", "standalone"])
+def test_checkout_and_standalone_settings_use_the_adjacent_inputs(tmp_path, python):
+    """Checkout and ashiba.toml paths prefer the declared adjacent tree."""
+    project = tmp_path / "project"
+    write_adjacent_project(project, python=python)
+    if not python:
+        (project / "PKG-INFO").touch()
+    write_adjacent_inputs(project / "cpp")
+    outside = tmp_path / "cpp"
+    write_adjacent_inputs(outside, catalog_tag="neighbor")
+
+    assert_adjacent_inputs(load_settings(project, environ={}), outside, "neighbor")
+
+
 @pytest.mark.req("SP-ASHIBA-014")
 def test_explicit_config_path_selects_a_cpp_project_in_a_mixed_checkout(tmp_path):
     """An explicit ashiba.toml can be read beside an unrelated pyproject.toml."""
