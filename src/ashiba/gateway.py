@@ -347,52 +347,51 @@ class Conan:
                 action,
             ) from None
 
+    def _effective_storage(self, home: Path) -> Path:
+        operation = "check Conan package storage"
+        action = _storage_action(home)
+        result = _execute(
+            [
+                self.executable,
+                "config",
+                "show",
+                "core.cache:storage_path",
+                "--format=json",
+            ],
+            self.environment,
+            operation,
+            action,
+        )
+        configuration = _json_result(result, operation, action)
+        if not isinstance(configuration, dict) or not isinstance(
+            configuration.get("core.cache:storage_path"), (str, type(None))
+        ):
+            raise AshibaError(operation, "Conan returned no package storage", action)
+        return Path(
+            configuration.get("core.cache:storage_path") or home / "p"
+        ).resolve()
+
     def configure_cache(
         self,
-        storage: Path,
+        storage: Path | None,
         *,
         remote_binaries: bool | None,
         remotes: tuple[str, ...] = (),
-    ) -> None:
-        """Align storage and declared remote policy only when their values differ.
+    ) -> Path:
+        """Configure the cache and return its effective package storage.
 
-        Conan resolves the effective storage shared by the importer and children.
-        None leaves remote settings alone for offline and recipe-only stages.
-        Otherwise declared names must be enabled and Conan's matching must select
-        exactly those names before any recipe retrieval or remote policy changes.
-        Explicit home selections, including the default home, are honored.
+        With no storage path, keep the one Conan already uses. With no remote
+        policy, leave remote settings alone for offline and recipe-only stages.
+        Otherwise Conan must select exactly the declared, enabled remotes before
+        any recipe retrieval or remote policy changes.
         """
         action = "make the selected Conan home and package storage writable"
         try:
             home = Path(self.environment["CONAN_HOME"])
-            storage = storage.resolve()
+            current = self._effective_storage(home)
+            storage = current if storage is None else storage.resolve()
             storage.mkdir(parents=True, exist_ok=True)
-            storage_action = _storage_action(home)
-            result = _execute(
-                [
-                    self.executable,
-                    "config",
-                    "show",
-                    "core.cache:storage_path",
-                    "--format=json",
-                ],
-                self.environment,
-                "check Conan package storage",
-                storage_action,
-            )
-            configuration = _json_result(
-                result, "check Conan package storage", storage_action
-            )
-            if not isinstance(configuration, dict) or not isinstance(
-                configuration.get("core.cache:storage_path", ""), (str, type(None))
-            ):
-                raise AshibaError(
-                    "check Conan package storage",
-                    "Conan returned no package storage",
-                    storage_action,
-                )
-            current = Path(configuration.get("core.cache:storage_path") or home / "p")
-            if current.resolve() != storage:
+            if current != storage:
                 conf = home / "global.conf"
                 lines = (
                     conf.read_text(encoding="utf-8").splitlines()
@@ -408,12 +407,21 @@ class Conan:
                     "\n".join([*lines, f"core.cache:storage_path={storage}"]) + "\n",
                     encoding="utf-8",
                 )
+                current = self._effective_storage(home)
+                if current != storage:
+                    raise AshibaError(
+                        "configure Conan package storage",
+                        f"Conan uses {current} instead of the requested {storage}",
+                        "correct or remove core.cache:storage_path in the overriding "
+                        f"Conan configuration, such as {home / 'global_user.conf'}, "
+                        "or select another Conan home",
+                    )
         except (OSError, ValueError, KeyError):
             raise AshibaError(
                 "configure Conan cache", "cannot configure package storage", action
             ) from None
         if remote_binaries is None:
-            return
+            return storage
         operation = "configure Conan remotes"
         action = (
             "check the remotes in the selected Conan home, then retry ashiba prepare"
@@ -493,6 +501,7 @@ class Conan:
                 operation,
                 action,
             )
+        return storage
 
     def require_cached_tools(self, graph: tuple[str, ...]) -> None:
         """Reject missing CMake/Ninja binaries before dependency installation."""

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.10.1
+
+Changes to the package storage default for a selected Conan home.
+
+- When you select a Conan home and omit `package-storage`, use the home's
+  effective storage without rewriting `global.conf`. To keep using `<home>/p`
+  when the home configures another location, set `package-storage` explicitly
+  to `<home>/p`.
+- Stop before fetching dependencies if a higher-priority Conan setting still
+  overrides the requested package storage after `global.conf` is updated.
+
 ## 0.9.0
 
 Changes to wheel and editable build preparation. No configuration migration is

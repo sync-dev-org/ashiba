@@ -170,22 +170,18 @@ def prepare(
     no toolchain; install/all return the consumer's generated CMake toolchain.
     """
     environment = dict(os.environ if environ is None else environ)
-    home = Path(
-        settings.conan_home or environment.get("CONAN_HOME") or settings.output / "home"
-    ).resolve()
-    storage = settings.package_storage or (
-        home / "p"
-        if settings.conan_home or environment.get("CONAN_HOME")
-        else settings.output / "packages"
-    )
-    storage = storage.resolve()
+    selected_home = settings.conan_home or environment.get("CONAN_HOME")
+    home = Path(selected_home or settings.output / "home").resolve()
+    storage = settings.package_storage
+    if storage is None and not selected_home:
+        storage = settings.output / "packages"
     if toolchain is not None:
         return PreparationResult(
             settings.output,
             toolchain,
             MappingProxyType(build_environment(None, environ=environment)),
             home,
-            storage,
+            (storage if storage is not None else home / "p").resolve(),
         )
     if settings.remote_binaries and settings.mode != "development":
         raise AshibaError(
@@ -219,7 +215,7 @@ def prepare(
             "cannot create preparation output",
             "make the output directory writable",
         ) from None
-    conan.configure_cache(
+    storage = conan.configure_cache(
         storage,
         remote_binaries=None
         if settings.stage == "recipes" or settings.mode == "offline"

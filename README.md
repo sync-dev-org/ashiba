@@ -17,7 +17,7 @@ requirements and put the wrapper on `backend-path`:
 
 ```toml
 [build-system]
-requires = ["ashiba==0.9.0", "conan==2.34.0"]
+requires = ["ashiba==0.10.1", "conan==2.34.0"]
 build-backend = "backend"
 backend-path = ["_build"]
 
@@ -571,6 +571,9 @@ This selection applies to dependency graphs, binary restoration, and
 
 After validating the selection, ashiba updates `recipes-only` only for declared,
 enabled remotes whose current value differs from the requested binary policy.
+The updates are saved in the selected Conan home and persist even if preparation
+fails. Use a dedicated Conan home for builds that need a different remote binary
+policy.
 Undeclared and disabled remotes keep their settings. A repeated selection with
 the same policy does not run `conan remote update`. Changes in the default user
 home are announced only when a remote actually needs updating. Offline mode
@@ -637,7 +640,7 @@ their public sources. Check `restore.json` from `fetch` and
 Install the tools for a standalone C++ project, then prepare its `ashiba.toml`:
 
 ```sh
-uv tool install ashiba==0.9.0
+uv tool install ashiba==0.10.1
 uv tool install conan==2.34.0
 ashiba prepare . --purpose cpp --stage all
 ```
@@ -672,20 +675,22 @@ hyphenated TOML names for the nine build choices in the table. Purpose selection
 is an explicit argument, not an `ASHIBA_*` variable.
 
 Without an explicit Conan home, preparation uses `CONAN_HOME` if set, otherwise
-`output/home`. Package storage defaults to `<explicit Conan home>/p` or
-`<CONAN_HOME>/p`; without either home selection it defaults to `output/packages`.
+`output/home`. If you select a home through `conan-home` or `CONAN_HOME` and omit
+`package-storage`, ashiba uses the storage that Conan reports for that home.
+Conan defaults to `<home>/p` when it has no `core.cache:storage_path` setting.
+Ashiba preserves that home's `global.conf`, including its modification time.
+If you omit both home and storage, ashiba uses `output/home` and
+`output/packages`.
 
-Ashiba asks Conan for the selected home's effective package storage. When its
-resolved absolute path equals the selected storage, ashiba leaves `global.conf`
-unchanged, including its modification time. Otherwise it writes
-`core.cache:storage_path` so the binary importer and later Conan operations use
-the selected storage. Conan cannot start when the existing setting names an
-unusable directory. Preparation then stops at the Conan version check without
-changing `global.conf`. The error names that file and asks you to correct or
-remove `core.cache:storage_path` or select another home; it also gives the CLI
-installation command in case the home configuration is valid. Existing storage
-settings do not change the defaults above. This supports sequential use of a
-shared home; Conan's cache does not support concurrent use of the same home.
+When the requested storage differs from Conan's effective path, ashiba writes
+`core.cache:storage_path` to `global.conf` and checks the effective path again
+before fetching dependencies. If a higher-priority setting such as
+`global_user.conf` still selects a different path, preparation stops. Correct
+or remove the overriding setting, or select another Conan home. If an existing
+setting names an unusable directory, preparation stops at the Conan version
+check and shows how to correct the setting or select another home. The error
+also gives the CLI installation command in case the home configuration is valid.
+Use a shared Conan home sequentially.
 
 Reuse the paths returned by the first stage when splitting preparation:
 

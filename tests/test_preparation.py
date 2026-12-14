@@ -809,6 +809,86 @@ def test_sequential_outputs_share_default_storage_without_rewriting_configuratio
         assert Path(dependency["package_folder"]).is_relative_to(result.package_storage)
 
 
+@pytest.mark.req("SP-ASHIBA-051")
+@pytest.mark.parametrize("home_source", ["setting", "environment"])
+@pytest.mark.parametrize("configured_storage", [False, True], ids=["default", "custom"])
+@pytest.mark.parametrize("fails", [False, True], ids=["success", "failure"])
+def test_selected_home_keeps_effective_storage_configuration(
+    native_project, tmp_path, home_source, configured_storage, fails
+):
+    """Preserve the selected home's storage settings on success and failure."""
+    settings, env = native_project
+    home = Path(env["CONAN_HOME"])
+    conf = home / "global.conf"
+    storage = home / "p"
+    if configured_storage:
+        storage = tmp_path / "existing packages"
+        (home / "p").rename(storage)
+        conf.write_text(f"core.cache:storage_path={storage}\n", encoding="utf-8")
+    os.utime(conf, ns=(1_600_000_000_000_000_000,) * 2)
+    before = conf.read_bytes(), conf.stat().st_mtime_ns
+    if home_source == "setting":
+        settings = load_settings(
+            tmp_path, overrides={"conan-home": str(home)}, environ={}
+        )
+        del env["CONAN_HOME"]
+
+    if fails:
+        with pytest.raises(AshibaError) as caught:
+            preparation.prepare(replace(settings, mode="offline"), environ=env)
+        assert caught.value.operation == "install dependencies"
+    else:
+        result = preparation.prepare(replace(settings, stage="recipes"), environ=env)
+        assert result.conan_home == home
+        assert result.package_storage == storage
+    assert (conf.read_bytes(), conf.stat().st_mtime_ns) == before
+
+
+@pytest.mark.req("SP-ASHIBA-051")
+@pytest.mark.req("SP-ASHIBA-012")
+def test_overridden_explicit_storage_stops_before_dependency_retrieval(
+    native_project, tmp_path, monkeypatch
+):
+    """An overriding user setting stops preparation and points to the correction."""
+    settings, env = native_project
+    home = Path(env["CONAN_HOME"])
+    effective = tmp_path / "user packages"
+    (home / "p").rename(effective)
+    override = home / "global_user.conf"
+    override.write_text(f"core.cache:storage_path={effective}\n", encoding="utf-8")
+    calls = observe_processes(monkeypatch)
+    requested = tmp_path / "requested packages"
+
+    with pytest.raises(AshibaError) as caught:
+        preparation.prepare(replace(settings, package_storage=requested), environ=env)
+
+    assert "storage" in caught.value.operation
+    assert str(override) in caught.value.next_action
+    assert "core.cache:storage_path" in caught.value.next_action
+    assert "correct" in caught.value.next_action
+    assert "another Conan home" in caught.value.next_action
+    assert f"core.cache:storage_path={requested}" in (home / "global.conf").read_text(
+        encoding="utf-8"
+    )
+    assert not any(
+        Path(call[0]).stem == "gh" or call[1:2] in (["export"], ["graph"], ["install"])
+        for call in calls
+    )
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+def test_omitting_home_and_storage_uses_output_directories(native_project):
+    """Preparation provides its own home and package storage under its output."""
+    settings, env = native_project
+    del env["CONAN_HOME"]
+    result = preparation.prepare(replace(settings, stage="recipes"), environ=env)
+    assert result.conan_home == settings.output / "home"
+    assert result.package_storage == settings.output / "packages"
+    assert f"core.cache:storage_path={result.package_storage}" in (
+        result.conan_home / "global.conf"
+    ).read_text(encoding="utf-8")
+
+
 @pytest.mark.req("SP-ASHIBA-014")
 @pytest.mark.req("SP-ASHIBA-033")
 @pytest.mark.req("SP-ASHIBA-043")
@@ -1785,7 +1865,7 @@ def test_fetch_checks_release_tool_binaries_after_recording_restore(
 @pytest.mark.req("SP-ASHIBA-033")
 @pytest.mark.parametrize("staged", [False, True])
 @pytest.mark.parametrize("mode", ["development", "release"])
-@pytest.mark.parametrize("storage_choice", ["default", "explicit"])
+@pytest.mark.parametrize("storage_choice", ["default", "configured", "explicit"])
 def test_binary_restore_and_install_share_inputs_and_reuse_archived_packages(
     binary_job, tmp_path, staged, mode, storage_choice
 ):
@@ -1795,12 +1875,16 @@ def test_binary_restore_and_install_share_inputs_and_reuse_archived_packages(
     storage = (
         home / "p" if storage_choice == "default" else tmp_path / "custom packages"
     )
-    if storage_choice == "explicit":
+    if storage_choice != "default":
         (home / "p").rename(storage)
+    if storage_choice == "configured":
+        (home / "global.conf").write_text(
+            f"core.cache:storage_path={storage}\n", encoding="utf-8"
+        )
     settings = replace(
         settings,
         mode=mode,
-        package_storage=None if storage_choice == "default" else storage,
+        package_storage=storage if storage_choice == "explicit" else None,
     )
     if staged:
         fetched = preparation.prepare(replace(settings, stage="fetch"), environ=env)
@@ -1841,6 +1925,36 @@ def test_binary_restore_and_install_share_inputs_and_reuse_archived_packages(
     assert token not in repr(result.environment)
     assert result.toolchain.is_file()
     assert token not in (settings.output / "restore.json").read_text()
+
+
+@pytest.mark.req("SP-ASHIBA-051")
+@pytest.mark.req("SP-ASHIBA-009")
+def test_offline_preparation_uses_binary_restored_into_configured_storage(
+    binary_job_template, tmp_path, conan, run_conan
+):
+    """An offline install uses the binary restored by Conan into the home's cache."""
+    settings, env = copy_template(binary_job_template, tmp_path, conan)
+    home = Path(env["CONAN_HOME"])
+    storage = tmp_path / "existing packages"
+    (home / "p").rename(storage)
+    (home / "global.conf").write_text(
+        f"core.cache:storage_path={storage}\n", encoding="utf-8"
+    )
+    run_conan(
+        [conan.executable, "cache", "restore", str(tmp_path / "binary.tgz")],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    result = preparation.prepare(replace(settings, mode="offline"), environ=env)
+
+    assert result.package_storage == storage
+    nodes = json.loads(result.install_graph.read_text())["graph"]["nodes"].values()
+    (dependency,) = [node for node in nodes if node.get("name") == "dependency"]
+    assert dependency["binary"] == "Cache"
+    assert Path(dependency["package_folder"]).is_relative_to(storage)
 
 
 @pytest.mark.req("SP-ASHIBA-038")

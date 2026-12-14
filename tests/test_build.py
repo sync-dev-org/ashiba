@@ -1312,8 +1312,10 @@ def recipe_project_template(tmp_path_factory):
     source.mkdir(parents=True)
     (source / "conanfile.py").write_text(
         "from conan import ConanFile\nclass SDK(ConanFile):\n"
-        '    name = "sdk"\n    exports = "patches/*"\n'
+        '    name = "sdk"\n    exports = "RECIPES-NOTICE", "patches/*"\n'
     )
+    license_file = Path(__file__).resolve().parents[1] / "LICENSE"
+    shutil.copyfile(license_file, source / "RECIPES-NOTICE")
     (source / "conandata.yml").write_text("sources: {}\n")
     (source / "patches").mkdir()
     (source / "patches" / "fix.patch").write_text("fixture patch\n")
@@ -1326,6 +1328,7 @@ def recipe_project_template(tmp_path_factory):
         if p.is_file()
     }
     with tarfile.open(root / "recipes.tgz", "w:gz") as destination:
+        destination.add(license_file, arcname="LICENSE")
         destination.add(source, arcname="recipes/sdk")
     return root, reference, contents
 
@@ -1445,6 +1448,61 @@ def test_sdist_bundles_locked_cache_exports_without_changing_source(
         result.recipe_folders["sdk"] / "patches/fix.patch"
     ).read_text() == "fixture patch\n"
     assert not any(c[1] == "source" or Path(c[0]).stem == "gh" for c in calls)
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.parametrize(
+    "cached",
+    [
+        pytest.param(False, id="from-archive"),
+        pytest.param(True, id="from-cache", marks=pytest.mark.req("SP-ASHIBA-008")),
+    ],
+)
+def test_sdist_preserves_recipe_notice_when_prepared_in_a_fresh_home(
+    recipe_project, tmp_path, monkeypatch, cached
+):
+    """An sdist preserves the exported notice when it restores the locked recipe."""
+    _, reference, _, original_archive = recipe_project
+    notice = "RECIPES-NOTICE"
+    with tarfile.open(original_archive) as archive:
+        license_bytes = archive.extractfile("LICENSE").read()
+        assert archive.extractfile(f"recipes/sdk/{notice}").read() == license_bytes
+
+    monkeypatch.setenv(
+        "CONAN_HOME", str(tmp_path / ("seed-home" if cached else "build-home"))
+    )
+    if cached:
+        original_archive.write_bytes(b"cache reuse must not read this archive")
+    name = build.build_sdist(str(tmp_path / "sdist"))
+    root = name.removesuffix(".tar.gz")
+    unpacked = tmp_path / "unpacked"
+    with tarfile.open(tmp_path / "sdist" / name) as archive:
+        member = f"{root}/ashiba-recipes/sdk/{notice}"
+        assert member in archive.getnames()
+        assert archive.extractfile(member).read() == license_bytes
+        archive.extractall(unpacked, filter="data")
+    original_archive.unlink()
+
+    fresh_home = tmp_path / "fresh-home"
+    fresh_packages = tmp_path / "fresh-packages"
+    result = build.prepare(
+        replace(
+            build.load_settings(unpacked / root),
+            stage="recipes",
+            output=tmp_path / "rebuilt-output",
+            conan_home=fresh_home,
+            package_storage=fresh_packages,
+        )
+    )
+    assert result.recipe_references == (reference,)
+    assert (result.recipe_folders["sdk"] / notice).read_bytes() == license_bytes
+    fresh = checked_conan(
+        "2.34.0",
+        result.output,
+        environ={**result.environment, "CONAN_HOME": str(fresh_home)},
+    )
+    export_folder = fresh.recipe_folder(reference).resolve()
+    assert export_folder.is_relative_to(fresh_packages.resolve())
 
 
 @pytest.mark.req("SP-ASHIBA-018")
