@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.14.0
+
+- Python wrappers can override `lockfile` and `recipes` through
+  `load_settings(..., overrides=...)`. `recipes` accepts a declaration table
+  or a JSON or TOML file path. If your wrapper reads these inputs separately
+  and replaces them after loading settings, pass them in `overrides` instead.
+  Use absolute paths if your wrapper resolves them from the working directory.
+  Relative overrides use the selected configuration file's directory.
+- Preparation reads recipe declarations when it uses them. Offline `all` and
+  `fetch`, and `install` in every mode, can use a prepared Conan cache when the
+  declaration file is absent. Displaying or comparing settings leaves the
+  declaration unread. For online preparation, a single build can use bundled
+  recipes, exact Conan cache revisions, and recipes from one archive. ashiba
+  opens the archive only when the bundle and cache leave a recipe missing.
+
 ## 0.13.0
 
 - Extracted Python sdists now resolve `[tool.ashiba]` `baseline` paths that

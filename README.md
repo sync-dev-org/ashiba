@@ -17,7 +17,7 @@ requirements and put the wrapper on `backend-path`:
 
 ```toml
 [build-system]
-requires = ["ashiba==0.13.0", "conan==2.34.0"]
+requires = ["ashiba==0.14.0", "conan==2.34.0"]
 build-backend = "backend"
 backend-path = ["_build"]
 
@@ -497,13 +497,24 @@ recipes = "inputs/recipes.toml"
 `[recipes]` header. A JSON file contains the equivalent object. Its local
 `location` path is relative to that declaration file's directory.
 
+ashiba reads and validates the recipe declaration when preparation uses it.
+The `recipes` stage uses the declaration in every mode. Online `fetch` and
+`all` use it to prepare recipes. sdist creation uses it to decide whether to
+bundle the declared recipes. Setting `include-sdist = false` is enough to
+skip bundling, including when a Python wrapper supplies the settings.
+Offline `fetch` and `all`, and `install` in every mode, can run with a prepared
+Conan cache even if the declaration file is missing. Displaying or comparing
+the settings also leaves the declaration unread.
+
 The tar archive contains `recipes/<name>/conanfile.py` and the other files
 exported by each declared recipe. ashiba verifies the SHA-256 before extraction
-and checks exported revisions against the lockfile. Exact cached recipes avoid archive retrieval and
-authentication. With `include-sdist = true`, sdist creation exports locked
-recipes and bundles them under `ashiba-recipes/`; subsequent builds use those
-bundled recipes without downloading the archive again. The consumer must
-include its wrapper, source, profiles, and lockfile in the sdist as well.
+and checks exported revisions against the lockfile. In online preparation,
+ashiba checks each bundled recipe against its locked revision. For each name
+without a bundled recipe, it uses the exact revision from the Conan cache
+when available. If any names are still missing, ashiba verifies and extracts
+the archive once. With `include-sdist = true`, sdist creation exports locked
+recipes and bundles them under `ashiba-recipes/`. The consumer must include
+its wrapper, source, profiles, and lockfile in the sdist as well.
 
 ### Binary restoration
 
@@ -598,8 +609,8 @@ and the `recipes` stage skip remote validation and updates.
 
 | Stage | Operations |
 | --- | --- |
-| `recipes` | Check the Conan CLI and export declared locked recipes; no binary restoration or install. In offline mode, use cached locked recipes. |
-| `fetch` | Export recipes and restore binaries when configured; no `conan install`. |
+| `recipes` | Check the Conan CLI and prepare the declared locked recipes; no binary restoration or install. In offline mode, use cached locked recipes. |
+| `fetch` | Prepare recipes and restore binaries when configured in an online mode; no `conan install`. |
 | `install` | Use the prepared cache, run `conan install`, and obtain the generated build environment. No authenticated archive retrieval. |
 | `all` | Complete preparation (default). |
 
@@ -646,10 +657,10 @@ defaults to the `cpp` purpose, while wheel hooks use `wheel`. Write compiler
 settings explicitly in the profiles so that the host and container resolve the
 same packages.
 
-`fetch` verifies the recipe archive, binary catalog, and binary archives on the
-host; `install` does not verify the archives again. Dependencies without a
-matching binary are built in the container and can still need network access for
-their public sources. Check `restore.json` from `fetch` and
+`fetch` verifies the binary catalog, binary archives, and any recipe archive
+it needs on the host. `install` uses the prepared cache. Dependencies without
+a matching binary are built in the container and can still need network access
+for their public sources. Check `restore.json` from `fetch` and
 `install-graph.json` from `install` to see which packages were restored or built.
 
 ## Command and environment variables
@@ -657,7 +668,7 @@ their public sources. Check `restore.json` from `fetch` and
 Install the tools for a standalone C++ project, then prepare its `ashiba.toml`:
 
 ```sh
-uv tool install ashiba==0.13.0
+uv tool install ashiba==0.14.0
 uv tool install conan==2.34.0
 ashiba prepare . --purpose cpp --stage all
 ```
@@ -687,9 +698,19 @@ Build choices for `ashiba prepare` are:
 Priority is **command arguments > environment variables > selected purpose's
 platform settings > selected purpose settings > base platform settings > base
 file settings**. `load_settings(project, *, purpose="wheel",
-overrides=None, environ=None)` applies the same precedence: `overrides` uses the
-hyphenated TOML names for the nine build choices in the table. Purpose selection
-is an explicit argument, not an `ASHIBA_*` variable.
+overrides=None, environ=None)` accepts the nine hyphenated TOML names in the
+table plus `lockfile` and `recipes`. Python overrides take precedence over
+environment variables. The `lockfile` and `recipes` overrides are Python-only.
+Pass `purpose` directly to `load_settings`.
+
+Pass a file path for `lockfile` and a JSON or TOML file path or declaration
+table for `recipes`. Each override replaces its selected configuration value
+in full. Relative override paths and inline archive locations start at the
+selected configuration file's directory. Archive locations in external
+declarations start at the declaration file's directory. In an extracted sdist,
+ashiba uses explicit wrapper paths as supplied. For a configured recipe
+declaration path that starts with `..`, ashiba looks only inside the sdist when
+an operation uses the declaration.
 
 Without an explicit Conan home, preparation uses `CONAN_HOME` if set, otherwise
 `output/home`. If you select a home through `conan-home` or `CONAN_HOME` and omit

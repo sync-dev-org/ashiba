@@ -1611,6 +1611,43 @@ def recipe_project(recipe_project_template, project, tmp_path):
     return conan, reference, contents, archive
 
 
+@pytest.mark.req("SP-ASHIBA-017")
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-054")
+def test_sdist_uses_the_wrapper_recipe_declaration_from_an_install_setting(
+    project, recipe_project, tmp_path, monkeypatch
+):
+    """A wrapper can retain its recipe declaration for sdist creation after loading."""
+    _, _, contents, archive = recipe_project
+    monkeypatch.setenv("CONAN_HOME", str(tmp_path / "seed-home"))
+    config = project / "pyproject.toml"
+    config.write_text(
+        config.read_text()
+        .split("[tool.ashiba.recipes]")[0]
+        .replace("[tool.ashiba]\n", '[tool.ashiba]\nrecipes = "missing.json"\n')
+    )
+    settings = build.load_settings(
+        config,
+        overrides={
+            "stage": "install",
+            "mode": "offline",
+            "recipes": {
+                "location": str(archive),
+                "sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+                "names": ["sdk"],
+                "include-sdist": True,
+            },
+        },
+    )
+    archive.unlink()
+    output = tmp_path / "sdist"
+    name = build.Backend(settings=settings).build_sdist(output)
+    with tarfile.open(output / name) as sdist:
+        root = name.removesuffix(".tar.gz")
+        member = sdist.extractfile(f"{root}/ashiba-recipes/sdk/conanfile.py")
+        assert member.read() == contents["conanfile.py"]
+
+
 @pytest.mark.req("SP-ASHIBA-018")
 @pytest.mark.req("SP-ASHIBA-034")
 @pytest.mark.parametrize("cached", [False, True], ids=["from-archive", "from-cache"])
@@ -1817,6 +1854,43 @@ def test_sdist_without_inclusion_is_the_unmodified_backend_archive(
     assert (tmp_path / "sdist" / name).read_bytes() == (
         tmp_path / "baseline" / baseline
     ).read_bytes()
+    assert calls == []
+
+
+@pytest.mark.req("SP-ASHIBA-017")
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-054")
+@pytest.mark.parametrize("wrapper_settings", [False, True], ids=["default", "wrapper"])
+@pytest.mark.parametrize("include", ["false", '"false"'], ids=["boolean", "string"])
+def test_sdist_default_and_wrapper_use_the_same_recipe_inclusion_flag(
+    project, tmp_path, monkeypatch, wrapper_settings, include
+):
+    """A disabled bundle needs only the boolean, even with wrapper settings."""
+    (project / "conanfile.py").write_text("# consumer\n")
+    (project / "conan.lock").write_text('{"requires": []}')
+    (project / "profile").write_text("[settings]\n")
+    config = project / "pyproject.toml"
+    with config.open("a") as file:
+        file.write(f"[tool.ashiba.recipes]\ninclude-sdist = {include}\n")
+    backend = build.Backend(
+        settings=build.load_settings(config) if wrapper_settings else None
+    )
+    calls = observe_processes(monkeypatch)
+    output = tmp_path / "sdist"
+    if include == "false":
+        name = backend.build_sdist(output)
+        with tarfile.open(output / name) as archive:
+            assert any(
+                entry.endswith("/pyproject.toml") for entry in archive.getnames()
+            )
+            assert not any("/ashiba-recipes/" in entry for entry in archive.getnames())
+    else:
+        with pytest.raises(AshibaError) as caught:
+            backend.build_sdist(output)
+        assert "include-sdist" in caught.value.reason
+        assert "boolean" in caught.value.reason
+        assert caught.value.next_action
+        assert not output.exists()
     assert calls == []
 
 

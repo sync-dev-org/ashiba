@@ -8,6 +8,7 @@ import sys
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from types import MappingProxyType
 
@@ -48,6 +49,7 @@ _BUILD_CHOICES = (
     "package-storage",
     "remote-binaries",
 )
+_OVERRIDE_KEYS = {*_BUILD_CHOICES, "lockfile", "recipes"}
 _KEYS = {
     "consumer",
     "lockfile",
@@ -77,6 +79,87 @@ class RecipeArchive:
     sha256: str
     names: tuple[str, ...]
     include_sdist: bool = False
+
+
+@dataclass(frozen=True)
+class _RecipeDeclaration:
+    value: object
+    root: Path
+    from_sdist: bool
+    from_override: bool = False
+
+    @cached_property
+    def document(self) -> tuple[dict, Path]:
+        return _declaration(
+            self.value,
+            self.root,
+            "recipes",
+            from_sdist=self.from_sdist,
+            from_override=self.from_override,
+        )
+
+    @cached_property
+    def include_sdist(self) -> bool:
+        return _include_sdist(self.document[0])
+
+    @cached_property
+    def archive(self) -> RecipeArchive:
+        return _recipes(self.document[0], self.include_sdist)
+
+    @cached_property
+    def location(self) -> str | Path:
+        location = self.archive.location
+        if isinstance(location, str) and location.startswith(("https://", "http://")):
+            return location
+        _, base = self.document
+        return _path(str(location), base, "recipes.location", kind="file")
+
+
+@dataclass(frozen=True, init=False, repr=False, eq=False)
+class _SelectedArchive(RecipeArchive):
+    """Keep the selected declaration in Settings until its fields are used."""
+
+    def __init__(self, *, source: _RecipeDeclaration | None = None, **fields):
+        # dataclasses.replace supplies archive fields when copying this value.
+        archive = RecipeArchive(**fields) if source is None else source
+        object.__setattr__(self, "_input", archive)
+
+    def __repr__(self) -> str:
+        if isinstance(self._input, _RecipeDeclaration):
+            return "RecipeArchive(<declaration>)"
+        return repr(self._input)
+
+    def __eq__(self, other: object):
+        if isinstance(other, _SelectedArchive):
+            return self._input == other._input
+        if isinstance(other, RecipeArchive):
+            return self._input == other
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(self._input)
+
+    @property
+    def include_sdist(self) -> bool:
+        return self._input.include_sdist
+
+    @property
+    def location(self) -> str | Path:
+        return self._input.location
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return self._archive.names
+
+    @property
+    def sha256(self) -> str:
+        return self._archive.sha256
+
+    @property
+    def _archive(self) -> RecipeArchive:
+        if isinstance(self._input, _RecipeDeclaration):
+            return self._input.archive
+        return self._input
 
 
 @dataclass(frozen=True)
@@ -128,15 +211,37 @@ def load_settings(
 ) -> Settings:
     """Read a project directory or an explicit configuration file without writing.
 
-    ``overrides`` uses the TOML key names for build choices. Relative paths,
-    including environment and argument paths, are based on the config directory.
-    External archive declarations instead use their own directory.
+    ``overrides`` uses the TOML key names for build choices, lockfile and recipes.
+    Override paths are relative to the config directory. Archive locations in
+    external declarations are relative to the declaration file. Recipe
+    declarations are read when their contents are needed.
     """
     _choice(purpose, "purpose")
     file, document = _find_config(Path(project).resolve())
-    is_python = file.name == "pyproject.toml"
+    settings = _load_settings(file, document, purpose, overrides, environ)
+    assert settings is not None
+    return settings
+
+
+def load_sdist_settings(project: str | Path) -> Settings | None:
+    """Load preparation inputs only when the project requests recipe inclusion."""
+    found = _find_config(Path(project).resolve(), required=False)
+    if found is None:
+        return None
+    file, document = found
+    return _load_settings(file, document, "wheel", None, None, sdist_only=True)
+
+
+def _load_settings(
+    file: Path,
+    document: dict,
+    purpose: str,
+    overrides: Mapping[str, object] | None,
+    environ: Mapping[str, str] | None,
+    *,
+    sdist_only: bool = False,
+) -> Settings | None:
     values = _project_values(file, document, purpose)
-    version = _conan_version(document, values, is_python)
 
     environment = os.environ if environ is None else environ
     runtime_values = {}
@@ -145,14 +250,29 @@ def load_settings(
         if name in environment:
             runtime_values[key] = environment[name]
     if overrides is not None:
-        _known_keys(overrides, set(_BUILD_CHOICES))
+        _known_keys(overrides, _OVERRIDE_KEYS)
         runtime_values.update(overrides)
+    if isinstance(runtime_values.get("lockfile"), Path):
+        runtime_values["lockfile"] = str(runtime_values["lockfile"])
     values.update(runtime_values)
     build_profile_key = "build-profile" if "build-profile" in values else "host-profile"
 
     root = file.parent
     from_sdist = _is_extracted_sdist(file)
-    recipes = _recipes(values.get("recipes"), root, from_sdist=from_sdist)
+    recipes = None
+    if "recipes" in values:
+        value = values["recipes"]
+        if isinstance(value, Mapping):
+            value = dict(value)
+            if isinstance(value.get("names"), list):
+                value["names"] = value["names"].copy()
+        source = _RecipeDeclaration(
+            value, root, from_sdist, from_override="recipes" in runtime_values
+        )
+        recipes = _SelectedArchive(source=source)
+    if sdist_only and (recipes is None or not recipes.include_sdist):
+        return None
+    version = _conan_version(document, values, file.name == "pyproject.toml")
     binaries = _binaries(values.get("binaries"), root, from_sdist=from_sdist)
     return Settings(
         config_file=file,
@@ -172,6 +292,7 @@ def load_settings(
             required=True,
             kind="file",
             from_sdist=from_sdist,
+            from_override="lockfile" in runtime_values,
         ),
         host_profile=_profile(
             _text(values, "host-profile"),
@@ -206,21 +327,6 @@ def load_settings(
         ),
         remotes=_remote_names(values.get("remotes", ["conancenter"])),
     )
-
-
-def load_sdist_settings(project: str | Path) -> Settings | None:
-    """Load preparation inputs only when the project requests recipe inclusion."""
-    found = _find_config(Path(project).resolve(), required=False)
-    if found is None:
-        return None
-    file, document = found
-    values = _project_values(file, document, "wheel")
-    if values.get("recipes") is None:
-        return None
-    declaration, _ = _declaration(
-        values["recipes"], file.parent, "recipes", from_sdist=_is_extracted_sdist(file)
-    )
-    return load_settings(file) if _include_sdist(declaration) else None
 
 
 def _is_extracted_sdist(file: Path) -> bool:
@@ -340,16 +446,16 @@ def _table(value: object, key: str) -> dict:
     return value
 
 
-def _known_keys(values: Mapping, allowed: set[str]) -> None:
+def _known_keys(values: Mapping, allowed: set[str], *, prefix: str = "") -> None:
     for key in values:
         if key not in allowed:
-            _fail(f"unknown setting {key}", "use a documented setting name")
+            _fail(f"unknown setting {prefix}{key}", "use a documented setting name")
 
 
-def _text(values: Mapping, key: str) -> str:
+def _text(values: Mapping, key: str, *, prefix: str = "") -> str:
     value = values.get(key)
     if not isinstance(value, str) or not value.strip():
-        _fail(f"{key} must be a nonempty string")
+        _fail(f"{prefix}{key} must be a nonempty string")
     return value
 
 
@@ -359,20 +465,21 @@ def _choice(value: object, key: str) -> str:
     return value
 
 
-def _read_document(file: Path) -> dict:
+def _read_document(file: Path, *, key: str | None = None) -> dict:
+    source = f"{key} at {file}" if key else str(file)
     suffix = file.suffix.lower()
     if suffix not in (".json", ".toml"):
-        _fail(f"unsupported declaration format: {file}", "use a JSON or TOML file")
+        _fail(f"unsupported declaration format: {source}", "use a JSON or TOML file")
     try:
         contents = file.read_text(encoding="utf-8")
         value = json.loads(contents) if suffix == ".json" else tomllib.loads(contents)
     except (OSError, ValueError) as error:
         raise SettingsError(
             "read settings",
-            f"cannot read input file: {file}",
+            f"cannot read input file: {source}",
             "make the file readable and correct its JSON or TOML syntax",
         ) from error
-    return _table(value, str(file))
+    return _table(value, source)
 
 
 def _find_config(project: Path, *, required=True) -> tuple[Path, dict] | None:
@@ -446,12 +553,13 @@ def _path(
     required: bool = False,
     kind: str | None = None,
     from_sdist: bool = False,
+    from_override: bool = False,
 ) -> Path:
     try:
         relative = Path(value)
         parts = relative.parts
         bundled = None
-        if required and parts[:1] == ("..",):
+        if required and not from_override and parts[:1] == ("..",):
             while parts[:1] == ("..",):
                 parts = parts[1:]
             bundled = root.joinpath(*parts)
@@ -517,51 +625,50 @@ def _conan_values(value: object, key: str) -> Mapping[str, str]:
 
 
 def _declaration(
-    value: object, root: Path, key: str, *, from_sdist: bool
+    value: object,
+    root: Path,
+    key: str,
+    *,
+    from_sdist: bool,
+    from_override: bool = False,
 ) -> tuple[dict, Path]:
-    if isinstance(value, str):
+    if isinstance(value, Path) or (isinstance(value, str) and value.strip()):
         file = _path(
-            value, root, key, required=True, kind="file", from_sdist=from_sdist
+            str(value),
+            root,
+            key,
+            required=True,
+            kind="file",
+            from_sdist=from_sdist,
+            from_override=from_override,
         )
-        return _read_document(file), file.parent
+        return _read_document(file, key=key), file.parent
     return _table(value, key), root
 
 
-def _recipes(value: object, root: Path, *, from_sdist: bool) -> RecipeArchive | None:
-    if value is None:
-        return None
-    declaration, base = _declaration(value, root, "recipes", from_sdist=from_sdist)
-    _known_keys(declaration, {"location", "sha256", "names", "include-sdist"})
-    location = _text(declaration, "location")
-    checksum = _text(declaration, "sha256")
+def _recipes(declaration: dict, include_sdist: bool) -> RecipeArchive:
+    _known_keys(
+        declaration, {"location", "sha256", "names", "include-sdist"}, prefix="recipes."
+    )
+    location = _text(declaration, "location", prefix="recipes.")
+    checksum = _text(declaration, "sha256", prefix="recipes.")
     if not re.fullmatch(r"[0-9a-fA-F]{64}", checksum):
         _fail(
             "recipes.sha256 must be a SHA-256 hex digest",
             "record the archive's SHA-256 digest",
         )
     names = declaration.get("names")
-    valid_names = (
+    if not (
         isinstance(names, list)
         and bool(names)
         and all(isinstance(name, str) and name.strip() for name in names)
         and len(set(names)) == len(names)
-    )
-    if not location.startswith(("https://", "http://")):
-        bundled = valid_names and all(
-            (root / _RECIPE_DIRECTORY / name / "conanfile.py").is_file()
-            for name in names
-        )
-        location = _path(
-            location, base, "recipes.location", required=not bundled, kind="file"
-        )
-    if not valid_names:
+    ):
         _fail(
             "recipes.names must be a nonempty list of distinct nonempty names",
             "list the recipe names contained in the archive in recipes.names",
         )
-    return RecipeArchive(
-        location, checksum.lower(), tuple(names), _include_sdist(declaration)
-    )
+    return RecipeArchive(location, checksum.lower(), tuple(names), include_sdist)
 
 
 def _include_sdist(declaration: dict) -> bool:

@@ -6,11 +6,13 @@ import os
 import platform
 import subprocess
 import sys
+from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
 from ashiba.errors import SettingsError
-from ashiba.settings import load_sdist_settings, load_settings
+from ashiba.settings import RecipeArchive, load_sdist_settings, load_settings
 
 
 def write_project(root, *, python=True, extra="", requires='"conan==2.15.1"'):
@@ -36,6 +38,205 @@ output = "out"
     return config
 
 
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-017")
+@pytest.mark.parametrize("external", [False, True], ids=["table", "file"])
+def test_wrapper_replaces_the_selected_lock_and_recipe_declaration(
+    tmp_path, monkeypatch, external
+):
+    """Wrapper inputs win over purpose and platform, with their own path bases."""
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+    config = write_project(
+        tmp_path,
+        extra="[tool.ashiba.purposes.cpp.platforms.linux-x86_64]\n"
+        'lockfile = "missing-default.lock"\nrecipes = "missing-default.json"\n',
+    )
+    lock = tmp_path / "wrapper.lock"
+    lock.touch()
+    declaration_root = tmp_path / "inputs" if external else tmp_path
+    declaration_root.mkdir(exist_ok=True)
+    archive = declaration_root / "sdk.tgz"
+    archive.touch()
+    declaration = {"location": "sdk.tgz", "sha256": "a" * 64, "names": ["sdk"]}
+    recipes = declaration
+    if external:
+        manifest = declaration_root / "recipes.json"
+        manifest.write_text(json.dumps(declaration))
+        recipes = manifest.relative_to(tmp_path)
+
+    with pytest.raises(SettingsError, match=r"lockfile.*missing-default\.lock"):
+        load_settings(config, purpose="cpp", environ={})
+    settings = load_settings(
+        config,
+        purpose="cpp",
+        overrides={"lockfile": lock.relative_to(tmp_path), "recipes": recipes},
+        environ={},
+    )
+    assert settings.lockfile == lock
+    assert isinstance(settings.recipes, RecipeArchive)
+    assert settings.recipes.location == archive
+    assert settings.recipes.names == ("sdk",)
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-054")
+def test_invalid_wrapper_inputs_do_not_fall_back_to_configuration(tmp_path):
+    """Missing wrapper files and incomplete tables identify the selected value."""
+    config = write_project(
+        tmp_path,
+        extra="[tool.ashiba.recipes]\n"
+        'location = "https://example.invalid/default.tgz"\n'
+        f'sha256 = "{"a" * 64}"\nnames = ["sdk"]\n',
+    )
+    with pytest.raises(SettingsError, match=r"lockfile.*missing-wrapper\.lock"):
+        load_settings(
+            config, overrides={"lockfile": "missing-wrapper.lock"}, environ={}
+        )
+    missing = load_settings(
+        config, overrides={"recipes": "missing-wrapper.json"}, environ={}
+    )
+    with pytest.raises(SettingsError, match=r"recipes.*missing-wrapper\.json"):
+        assert missing.recipes.names
+    incomplete = load_settings(
+        config,
+        overrides={"recipes": {"location": "wrapper.tgz", "names": ["sdk"]}},
+        environ={},
+    )
+    with pytest.raises(SettingsError, match="sha256"):
+        assert incomplete.recipes.names
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+def test_environment_cannot_override_lock_or_recipe_declaration(tmp_path):
+    """ASHIBA_LOCKFILE and ASHIBA_RECIPES leave the configured values in effect."""
+    config = write_project(
+        tmp_path,
+        extra="[tool.ashiba.recipes]\n"
+        'location = "https://example.invalid/default.tgz"\n'
+        f'sha256 = "{"a" * 64}"\nnames = ["sdk"]\n',
+    )
+    settings = load_settings(
+        config,
+        environ={"ASHIBA_LOCKFILE": "missing.lock", "ASHIBA_RECIPES": "missing.json"},
+    )
+    assert settings.lockfile == tmp_path / "conan.lock"
+    assert settings.recipes.location == "https://example.invalid/default.tgz"
+
+
+@pytest.mark.req("SP-ASHIBA-017")
+@pytest.mark.req("SP-ASHIBA-054")
+def test_wrapper_can_replace_or_clear_the_unread_recipe_declaration(tmp_path):
+    """Copying settings can change the stage and replace the original declaration."""
+    config = write_project(tmp_path, extra='recipes = "missing.json"\n')
+    settings = load_settings(config, overrides={"stage": "install"}, environ={})
+    with pytest.raises(SettingsError, match=r"recipes.*missing\.json"):
+        changed_stage = replace(settings, stage="recipes")
+        assert changed_stage.recipes.names
+
+    recipe = RecipeArchive("https://example.invalid/wrapper.tgz", "b" * 64, ("sdk",))
+    assert replace(settings, recipes=recipe).recipes == recipe
+    assert replace(settings, recipes=None).recipes is None
+
+
+@pytest.mark.req("SP-ASHIBA-017")
+@pytest.mark.req("SP-ASHIBA-054")
+@pytest.mark.parametrize("operation", ["repr", "equality"])
+@pytest.mark.parametrize(
+    "declaration", ["missing", "malformed", "invalid-digest", "directory", "valid"]
+)
+def test_settings_inspection_never_accesses_unused_recipe_inputs(
+    tmp_path, monkeypatch, operation, declaration
+):
+    """Independent settings can be logged or compared before an offline install."""
+    manifest = tmp_path / "declaration.json"
+    location = tmp_path / "archive.tgz"
+    values = {"location": location.name, "sha256": "a" * 64, "names": ["sdk"]}
+    recipe_setting = f'recipes = "{manifest.name}"\n'
+    if declaration == "malformed":
+        manifest.write_text("{bad JSON")
+    elif declaration == "invalid-digest":
+        recipe_setting = (
+            f'recipes = {{location = "{location.name}", '
+            'sha256 = "bad", names = ["sdk"]}\n'
+        )
+    elif declaration in ("directory", "valid"):
+        manifest.write_text(json.dumps(values))
+        if declaration == "directory":
+            location.mkdir()
+        else:
+            location.touch()
+    config = write_project(
+        tmp_path, extra='mode = "offline"\nstage = "install"\n' + recipe_setting
+    )
+    tracked = {str(manifest), str(location)}
+    accesses = []
+    real_resolve, real_stat, real_open = Path.resolve, os.stat, Path.open
+
+    def resolve(path, *args, **kwargs):
+        if str(path) in tracked:
+            accesses.append(("resolve", path))
+        return real_resolve(path, *args, **kwargs)
+
+    def stat(path, *args, **kwargs):
+        if str(path) in tracked:
+            accesses.append(("stat", path))
+        return real_stat(path, *args, **kwargs)
+
+    def open_path(path, *args, **kwargs):
+        if str(path) in tracked:
+            accesses.append(("open", path))
+        return real_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as guard:
+        guard.setattr(Path, "resolve", resolve)
+        guard.setattr(os, "stat", stat)
+        guard.setattr(Path, "open", open_path)
+        settings = load_settings(config, environ={})
+        separate = load_settings(config, environ={})
+        if operation == "repr":
+            assert "Settings(" in repr(settings)
+            assert "Settings(" in repr(separate)
+        else:
+            assert settings == separate
+            if declaration == "valid":
+                explicit = load_settings(
+                    config, overrides={"recipes": manifest.name}, environ={}
+                )
+                assert settings != explicit
+        assert accesses == []
+
+    if declaration == "valid":
+        assert settings.recipes.names == ("sdk",)
+        assert settings == separate
+    elif declaration == "missing":
+        recipe_stage = replace(settings, stage="recipes")
+        with pytest.raises(SettingsError) as caught:
+            assert recipe_stage.recipes.names
+        assert "recipes" in caught.value.reason
+        assert manifest.name in caught.value.reason
+        assert caught.value.next_action
+
+
+@pytest.mark.req("SP-ASHIBA-017")
+@pytest.mark.req("SP-ASHIBA-054")
+def test_wrapper_replaces_archive_location_without_inspecting_the_previous_file(
+    tmp_path,
+):
+    """Copying a recipe with a new location uses only the other declared fields."""
+    (tmp_path / "directory").mkdir()
+    config = write_project(
+        tmp_path,
+        extra='[tool.ashiba.recipes]\nlocation = "directory"\n'
+        f'sha256 = "{"A" * 64}"\nnames = ["sdk"]\ninclude-sdist = true\n',
+    )
+    previous = load_settings(config, environ={}).recipes
+    replacement = tmp_path / "replacement.tgz"
+    assert replace(previous, location=replacement) == RecipeArchive(
+        replacement, "a" * 64, ("sdk",), True
+    )
+
+
 PATH_SETTINGS = [
     "consumer",
     "lockfile",
@@ -53,7 +254,10 @@ def declare_path(config, key, value):
     if key in ("host-profile", "build-profile"):
         value = "./" + value
     if key == "recipes.location":
-        extra = f'recipes = {{location = {json.dumps(value)}, sha256 = "{"a" * 64}"}}\n'
+        extra = (
+            f"recipes = {{location = {json.dumps(value)}, "
+            f'sha256 = "{"a" * 64}", names = ["sdk"]}}\n'
+        )
         config.write_text(config.read_text() + extra)
     elif key in ("recipes", "binaries"):
         config.write_text(config.read_text() + f"{key} = {json.dumps(value)}\n")
@@ -66,6 +270,19 @@ def declare_path(config, key, value):
             + "\n"
         )
     return {"output": value} if key == "output" else None
+
+
+def bad_path_error(config, key, overrides):
+    """Inspect a declared recipe path when that input is used."""
+    if key in ("recipes", "recipes.location"):
+        settings = load_settings(config, overrides=overrides, environ={})
+        attribute = "location" if key == "recipes.location" else "names"
+        with pytest.raises(SettingsError) as caught:
+            getattr(settings.recipes, attribute)
+    else:
+        with pytest.raises(SettingsError) as caught:
+            load_settings(config, overrides=overrides, environ={})
+    return caught.value
 
 
 @pytest.mark.req("SP-ASHIBA-014")
@@ -553,6 +770,55 @@ def test_extracted_sdist_uses_its_bundled_inputs_regardless_of_parent(
 
 
 @pytest.mark.req("SP-ASHIBA-053")
+@pytest.mark.req("SP-ASHIBA-054")
+def test_sdist_uses_the_wrapper_inputs_and_rejects_a_missing_bundled_declaration(
+    tmp_path,
+):
+    """Declared paths need a bundled file; explicit wrapper paths can use the parent."""
+    project = tmp_path / "python"
+    config = write_adjacent_project(project)
+    (project / "PKG-INFO").touch()
+    write_adjacent_inputs(project / "cpp")
+    outside = tmp_path / "cpp"
+    write_adjacent_inputs(outside)
+    (outside / "declarations/recipes.json").write_text(
+        json.dumps(
+            {"location": "../recipes.tgz", "sha256": "b" * 64, "names": ["external"]}
+        )
+    )
+    overrides = {
+        "lockfile": "../cpp/conan.lock",
+        "recipes": "../cpp/declarations/recipes.json",
+    }
+    settings = load_settings(config, overrides=overrides, environ={})
+    assert settings.lockfile == outside / "conan.lock"
+    assert settings.recipes.location == outside / "recipes.tgz"
+    assert settings.recipes.names == ("external",)
+    (outside / "conan.lock").unlink()
+    with pytest.raises(SettingsError) as caught:
+        load_settings(config, overrides=overrides, environ={})
+    assert "lockfile" in caught.value.reason
+    assert str(outside / "conan.lock") in caught.value.reason
+    (outside / "declarations/recipes.json").unlink()
+    explicit = load_settings(
+        config, overrides={"recipes": overrides["recipes"]}, environ={}
+    )
+    with pytest.raises(SettingsError) as caught:
+        assert explicit.recipes.names
+    assert "recipes" in caught.value.reason
+    assert str(outside / "declarations/recipes.json") in caught.value.reason
+
+    missing = project / "cpp/declarations/recipes.json"
+    missing.unlink()
+    bundled = load_settings(config, environ={})
+    with pytest.raises(SettingsError) as caught:
+        assert bundled.recipes.names
+    assert "recipes" in caught.value.reason
+    assert str(missing) in caught.value.reason
+    assert "sdist" in caught.value.next_action
+
+
+@pytest.mark.req("SP-ASHIBA-053")
 @pytest.mark.req("SP-ASHIBA-012")
 def test_extracted_sdist_reports_a_missing_bundled_input_even_if_the_parent_has_it(
     tmp_path,
@@ -746,8 +1012,9 @@ def test_recipe_declaration_requires_distinct_nonempty_names(tmp_path, names):
         declaration["names"] = names
     (tmp_path / "recipes.json").write_text(json.dumps(declaration))
     write_project(tmp_path, extra='recipes = "recipes.json"\n')
+    settings = load_settings(tmp_path, environ={})
     with pytest.raises(SettingsError) as caught:
-        load_settings(tmp_path, environ={})
+        assert settings.recipes.names
     assert "names" in caught.value.reason
     assert caught.value.next_action
 
@@ -795,11 +1062,6 @@ def test_missing_or_invalid_required_values_identify_the_setting(
         ('modde = "offline"\n', "modde"),
         ("options = []\n", "options"),
         ('conf = {"jobs" = [1, 2]}\n', "conf"),
-        (
-            'recipes = {location = "https://example.invalid/r", sha256 = "bad"}\n',
-            "sha256",
-        ),
-        ('recipes = {location = "https://example.invalid/recipes"}\n', "sha256"),
         ('binaries = {repository = "example/deps"}\n', "catalog-tag"),
         ("purposes = []\n", "purposes"),
     ],
@@ -812,6 +1074,26 @@ def test_invalid_choices_tables_and_archive_inputs_stop_with_a_diagnosis(
     with pytest.raises(SettingsError) as caught:
         load_settings(tmp_path, environ={})
     assert key in caught.value.reason
+    assert caught.value.next_action
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-054")
+@pytest.mark.parametrize("checksum", ["", ', sha256 = "bad"'])
+def test_invalid_recipe_checksum_is_reported_when_the_declaration_is_used(
+    tmp_path, checksum
+):
+    """A missing or malformed declared digest identifies the needed correction."""
+    write_project(
+        tmp_path,
+        extra='recipes = {location = "https://example.invalid/r", names = ["sdk"]'
+        + checksum
+        + "}\n",
+    )
+    settings = load_settings(tmp_path, environ={})
+    with pytest.raises(SettingsError) as caught:
+        assert settings.recipes.names
+    assert "sha256" in caught.value.reason
     assert caught.value.next_action
 
 
@@ -889,8 +1171,9 @@ def test_malformed_external_json_is_a_settings_failure(tmp_path, contents):
     manifest = tmp_path / "recipes.json"
     manifest.write_text(contents)
     write_project(tmp_path, extra='recipes = "recipes.json"\n')
+    settings = load_settings(tmp_path, environ={})
     with pytest.raises(SettingsError) as caught:
-        load_settings(tmp_path, environ={})
+        assert settings.recipes.names
     assert str(manifest) in caught.value.reason
     assert caught.value.next_action
 
@@ -941,11 +1224,10 @@ def test_invalid_paths_identify_the_setting_and_how_to_correct_it(tmp_path, key,
     """Invalid path values report the operation, setting, and next action."""
     config = write_project(tmp_path)
     overrides = declare_path(config, key, value)
-    with pytest.raises(SettingsError) as caught:
-        load_settings(tmp_path, overrides=overrides, environ={})
-    assert caught.value.operation == "read settings"
-    assert key in caught.value.reason
-    assert key in caught.value.next_action
+    error = bad_path_error(config, key, overrides)
+    assert error.operation == "read settings"
+    assert key in error.reason
+    assert key in error.next_action
 
 
 @pytest.mark.req("SP-ASHIBA-014")
@@ -961,11 +1243,10 @@ def test_symlink_loops_identify_the_path_setting_and_how_to_correct_it(tmp_path,
     except (OSError, NotImplementedError) as error:
         pytest.skip(f"symbolic links unavailable: {error}")
     overrides = declare_path(config, key, loop.name)
-    with pytest.raises(SettingsError) as caught:
-        load_settings(tmp_path, overrides=overrides, environ={})
-    assert caught.value.operation == "read settings"
-    assert key in caught.value.reason
-    assert key in caught.value.next_action
+    error = bad_path_error(config, key, overrides)
+    assert error.operation == "read settings"
+    assert key in error.reason
+    assert key in error.next_action
 
 
 @pytest.mark.req("SP-ASHIBA-014")
@@ -991,11 +1272,10 @@ def test_paths_the_system_cannot_inspect_identify_the_setting(
         return real_stat(path, *args, **kwargs)
 
     monkeypatch.setattr(os, "stat", stat)
-    with pytest.raises(SettingsError) as caught:
-        load_settings(tmp_path, overrides=overrides, environ={})
-    assert caught.value.operation == "read settings"
-    assert key in caught.value.reason
-    assert key in caught.value.next_action
+    error = bad_path_error(config, key, overrides)
+    assert error.operation == "read settings"
+    assert key in error.reason
+    assert key in error.next_action
 
 
 @pytest.mark.req("SP-ASHIBA-014")
@@ -1125,7 +1405,7 @@ def test_recipe_sdist_inclusion_is_an_explicit_boolean(tmp_path, python, include
 
 @pytest.mark.req("SP-ASHIBA-018")
 @pytest.mark.parametrize("value", ["true", "1", 1, [], None])
-def test_invalid_recipe_sdist_inclusion_stops_before_preparation(tmp_path, value):
+def test_invalid_recipe_sdist_inclusion_stops_sdist_creation(tmp_path, value):
     """Only a TOML/JSON boolean selects recipe inclusion."""
     (tmp_path / "recipes.json").write_text(
         json.dumps(
@@ -1139,7 +1419,7 @@ def test_invalid_recipe_sdist_inclusion_stops_before_preparation(tmp_path, value
     )
     write_project(tmp_path, extra='recipes = "recipes.json"\n')
     with pytest.raises(SettingsError, match="include-sdist.*boolean"):
-        load_settings(tmp_path, environ={})
+        load_sdist_settings(tmp_path)
 
 
 @pytest.mark.req("SP-ASHIBA-018")
@@ -1486,9 +1766,8 @@ def test_platform_archive_tables_do_not_inherit_missing_entries(
             f"{key} = {selected}\n"
         ),
     )
-    with pytest.raises(SettingsError) as caught:
-        load_settings(tmp_path, environ={})
-    assert missing in caught.value.reason
+    error = bad_path_error(tmp_path, key, overrides=None)
+    assert missing in error.reason
 
 
 @pytest.mark.req("SP-ASHIBA-014")

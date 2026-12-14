@@ -1,5 +1,6 @@
 """Locked recipe preparation verifies archives before populating a real cache."""
 
+import errno
 import fnmatch
 import hashlib
 import io
@@ -20,7 +21,7 @@ from types import SimpleNamespace
 import pytest
 
 from ashiba import preparation
-from ashiba.errors import AshibaError
+from ashiba.errors import AshibaError, SettingsError
 from ashiba.gateway import checked_conan
 from ashiba.settings import BinaryRestore, RecipeArchive, load_settings
 
@@ -2089,6 +2090,114 @@ def test_offline_and_install_stages_reuse_prepared_cache_without_authentication(
     assert sum(c[1:2] == ["install"] for c in calls) == 2
 
 
+@pytest.mark.req("SP-ASHIBA-009")
+@pytest.mark.req("SP-ASHIBA-033")
+@pytest.mark.req("SP-ASHIBA-054")
+@pytest.mark.parametrize(
+    ("mode", "stage"),
+    [
+        ("offline", "all"),
+        ("offline", "fetch"),
+        ("offline", "install"),
+        ("development", "install"),
+        ("release", "install"),
+    ],
+)
+def test_prepared_cache_works_without_an_unused_recipe_declaration(
+    native_project, tmp_path, monkeypatch, mode, stage
+):
+    """Preparation uses the existing Conan cache even when the declaration is absent."""
+    original, env = native_project
+    prepared = preparation.prepare(original, environ=env)
+    with original.config_file.open("a") as config:
+        config.write('recipes = "missing-recipes.json"\n')
+    settings = load_settings(
+        tmp_path, overrides={"mode": mode, "stage": stage}, environ={}
+    )
+    if mode == "release":
+        settings = replace(
+            settings,
+            binaries=BinaryRestore(
+                "example/dependencies", "unused", "a" * 40, "b" * 64
+            ),
+            baseline=tmp_path / "unused-baseline.json",
+        )
+    calls = observe_processes(monkeypatch)
+    result = preparation.prepare(settings, environ=env)
+    assert result.conan_home == prepared.conan_home
+    assert result.package_storage == prepared.package_storage
+    assert result.recipe_references == ()
+    assert not any(Path(c[0]).stem == "gh" or c[1:2] == ["source"] for c in calls)
+    if stage == "fetch":
+        assert result.toolchain is None
+        assert not any(c[1:2] == ["install"] for c in calls)
+    else:
+        assert result.toolchain.is_file()
+
+
+@pytest.mark.req("SP-ASHIBA-033")
+@pytest.mark.req("SP-ASHIBA-054")
+def test_offline_recipe_stage_reads_the_declaration_to_return_cached_recipes(
+    tmp_path, conan
+):
+    """A specified declaration is required even when its recipe is already cached."""
+    reference = export_fixture(tmp_path, conan)
+    config = settings_fixture(tmp_path, {"requires": [reference]}).config_file
+    with config.open("a") as stream:
+        stream.write('recipes = "recipes.json"\n')
+    settings = load_settings(
+        config, overrides={"mode": "offline", "stage": "recipes"}, environ={}
+    )
+    with pytest.raises(SettingsError) as caught:
+        preparation.prepare(settings, environ=conan.environment)
+    assert "recipes" in caught.value.reason
+    assert "recipes.json" in caught.value.reason
+    assert caught.value.next_action
+
+    (tmp_path / "recipes.json").write_text(
+        json.dumps({"location": "unused.tgz", "sha256": "a" * 64, "names": ["sdk"]})
+    )
+    result = preparation.prepare(settings, environ=conan.environment)
+    assert result.recipe_references == (reference,)
+    assert dict(result.recipe_folders) == {"sdk": conan.recipe_folder(reference)}
+
+
+@pytest.mark.req("SP-ASHIBA-008")
+@pytest.mark.req("SP-ASHIBA-054")
+@pytest.mark.parametrize("cached", [True, False], ids=["cached", "missing"])
+def test_recipe_stage_requires_the_local_archive_only_on_a_cache_miss(
+    tmp_path, conan, cached
+):
+    """Only a missing locked revision requires access to the declared archive."""
+    if cached:
+        reference = export_fixture(tmp_path, conan)
+    else:
+        seed = checked_conan(
+            "2.34.0",
+            tmp_path / "seed-out",
+            environ={**os.environ, "CONAN_HOME": str(tmp_path / "seed-home")},
+        )
+        reference = export_fixture(tmp_path, seed)
+    config = settings_fixture(tmp_path, {"requires": [reference]}).config_file
+    with config.open("a") as stream:
+        stream.write(
+            '[recipes]\nlocation = "missing-archive.tgz"\n'
+            f'sha256 = "{"a" * 64}"\nnames = ["sdk"]\n'
+        )
+    settings = load_settings(config, overrides={"stage": "recipes"}, environ={})
+    if cached:
+        result = preparation.prepare(settings, environ=conan.environment)
+        assert result.recipe_references == (reference,)
+        assert dict(result.recipe_folders) == {"sdk": conan.recipe_folder(reference)}
+    else:
+        with pytest.raises(AshibaError) as caught:
+            preparation.prepare(settings, environ=conan.environment)
+        assert "recipes.location" in caught.value.reason
+        assert "missing-archive.tgz" in caught.value.reason
+        assert caught.value.next_action
+        assert not conan.recipe_cached(reference)
+
+
 @pytest.mark.req("SP-ASHIBA-013")
 def test_a_tool_reference_missing_from_the_lock_is_not_added(
     native_project, monkeypatch
@@ -2300,6 +2409,181 @@ def test_recipe_stage_returns_cache_export_folders_for_all_declared_names(
     }
     for name, folder in result.recipe_folders.items():
         assert (folder / "conanfile.py").read_bytes() == recipe_source(name)
+
+
+@pytest.fixture(scope="session")
+def mixed_recipe_template(tmp_path_factory):
+    """Compute locked revisions and share a seed cache containing only one recipe."""
+    root = tmp_path_factory.mktemp("mixed-recipes")
+    cached_home = template_conan(root)
+    seed = template_conan(root / "seed")
+    references = {
+        name: export_fixture(root, cached_home if name == "cached" else seed, name)
+        for name in ("first", "cached", "bundled", "last")
+    }
+    return root, references, archive_fixture(root, ("first", "last"))
+
+
+@pytest.fixture
+def mixed_recipe_project(tmp_path, conan, mixed_recipe_template):
+    """Give each test an extracted sdist and a private copy of the cache."""
+    template, references, archive = mixed_recipe_template
+    shutil.copytree(template / "home", tmp_path / "home", dirs_exist_ok=True)
+    project = tmp_path / "sdist"
+    bundled = project / "ashiba-recipes" / "bundled"
+    bundled.mkdir(parents=True)
+    (bundled / "conanfile.py").write_bytes(recipe_source("bundled"))
+    (project / "PKG-INFO").touch()
+    (project / "conanfile.py").touch()
+    (project / "conan.lock").write_text(
+        json.dumps({"requires": list(references.values())})
+    )
+    config = project / "pyproject.toml"
+    config.write_text(
+        '[build-system]\nrequires = ["conan==2.34.0"]\n[tool.ashiba]\n'
+        'consumer = "conanfile.py"\nlockfile = "conan.lock"\n'
+        'host-profile = "default"\nbuild-profile = "default"\noutput = "out"\n'
+        'stage = "recipes"\nrecipes = "recipes.json"\n'
+    )
+    assert conan.recipe_cached(references["cached"])
+    return config, references, archive
+
+
+@pytest.mark.req("SP-ASHIBA-008")
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-054")
+@pytest.mark.parametrize("override", [False, True], ids=["configured", "overridden"])
+def test_sdist_resolves_bundled_and_cached_recipes_without_opening_an_archive(
+    mixed_recipe_project, conan, monkeypatch, override
+):
+    """A partially bundled sdist uses the cached revision for each uncovered name."""
+    config, references, _ = mixed_recipe_project
+    names = ("bundled", "cached")
+    declaration = {"location": "missing.tgz", "sha256": "a" * 64, "names": list(names)}
+    declared = {**declaration, "names": ["bundled"]} if override else declaration
+    (config.parent / "recipes.json").write_text(json.dumps(declared))
+    (config.parent / "ashiba-recipes" / "cached").mkdir()
+
+    real_stat = os.stat
+
+    def stat(path, *args, **kwargs):
+        assert str(path) != str(config.parent / "missing.tgz"), "unused archive path"
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat)
+    if override:
+        default = preparation.prepare(
+            load_settings(config, environ={}), environ=conan.environment
+        )
+        assert default.recipe_references == (references["bundled"],)
+    calls = observe_processes(monkeypatch)
+    selected = load_settings(
+        config, overrides={"recipes": declaration} if override else None, environ={}
+    )
+    result = preparation.prepare(selected, environ=conan.environment)
+    assert result.recipe_references == tuple(references[name] for name in names)
+    assert tuple(result.recipe_folders.items()) == tuple(
+        (name, conan.recipe_folder(references[name])) for name in names
+    )
+    assert [Path(c[2]).name for c in calls if c[1:2] == ["export"]] == ["bundled"]
+    assert not any(Path(c[0]).stem == "gh" or c[1:2] == ["source"] for c in calls)
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-012")
+def test_sdist_stops_when_a_bundled_recipe_cannot_be_inspected_even_if_cached(
+    mixed_recipe_project, conan, monkeypatch
+):
+    """An inaccessible bundled recipe must not be replaced by a cached revision."""
+    config, references, _ = mixed_recipe_project
+    declaration = {"location": "missing.tgz", "sha256": "a" * 64, "names": ["cached"]}
+    (config.parent / "recipes.json").write_text(json.dumps(declaration))
+    conanfile = config.parent / "ashiba-recipes" / "cached" / "conanfile.py"
+    conanfile.parent.mkdir()
+    conanfile.write_bytes(recipe_source("cached"))
+    settings = load_settings(config, environ={})
+    real_stat = os.stat
+
+    def stat(path, *args, **kwargs):
+        if str(path) == str(conanfile):
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
+        assert str(path) != str(config.parent / "missing.tgz"), "unused archive path"
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat)
+    calls = observe_processes(monkeypatch)
+    with pytest.raises(AshibaError) as caught:
+        preparation.prepare(settings, environ=conan.environment)
+    assert "recipe" in caught.value.operation
+    assert str(conanfile) in caught.value.reason
+    assert "permission" in caught.value.next_action
+    assert not any(c[1:4] == ["cache", "path", references["cached"]] for c in calls)
+
+
+@pytest.mark.req("SP-ASHIBA-008")
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-054")
+@pytest.mark.parametrize("defect", [None, "digest", "bundled-revision"])
+def test_sdist_extracts_the_archive_once_for_recipes_missing_from_bundle_and_cache(
+    mixed_recipe_project, conan, monkeypatch, defect
+):
+    """Only uncovered recipes are extracted and exported, preserving declared order."""
+    config, references, archive = mixed_recipe_project
+    names = ("first", "cached", "bundled", "last")
+    project = config.parent
+    bundled = project / "ashiba-recipes" / "bundled"
+    if defect == "bundled-revision":
+        conan.export_recipe(bundled, references["bundled"])
+        assert conan.recipe_cached(references["bundled"])
+        (bundled / "conanfile.py").write_bytes(recipe_source("bundled", extra="# edit"))
+    local_archive = project / "recipes.tgz"
+    shutil.copyfile(archive, local_archive)
+    (project / "recipes.json").write_text(
+        json.dumps(
+            {
+                "location": local_archive.name,
+                "sha256": "0" * 64
+                if defect == "digest"
+                else hashlib.sha256(local_archive.read_bytes()).hexdigest(),
+                "names": names,
+            }
+        )
+    )
+    extractall = tarfile.TarFile.extractall
+    extracted = []
+
+    def record_extraction(package, *args, **kwargs):
+        extracted.append(Path(package.name))
+        return extractall(package, *args, **kwargs)
+
+    monkeypatch.setattr(tarfile.TarFile, "extractall", record_extraction)
+    calls = observe_processes(monkeypatch)
+    settings = load_settings(config, environ={})
+    if defect:
+        with pytest.raises(AshibaError) as caught:
+            preparation.prepare(settings, environ=conan.environment)
+        if defect == "digest":
+            assert caught.value.operation == "verify recipe archive"
+            assert "SHA-256" in caught.value.reason
+        else:
+            assert caught.value.operation == "verify recipe revision"
+            assert references["bundled"] in caught.value.reason
+        assert caught.value.next_action
+        assert extracted == []
+        assert not any(
+            conan.recipe_cached(references[name]) for name in ("first", "last")
+        )
+    else:
+        result = preparation.prepare(settings, environ=conan.environment)
+        assert result.recipe_references == tuple(references[name] for name in names)
+        assert tuple(result.recipe_folders.items()) == tuple(
+            (name, conan.recipe_folder(references[name])) for name in names
+        )
+        assert extracted == [local_archive]
+    exports = [Path(c[2]).name for c in calls if c[1:2] == ["export"]]
+    assert exports == (["bundled"] if defect else ["bundled", "first", "last"])
+    assert not any(Path(c[0]).stem == "gh" or c[1:2] == ["source"] for c in calls)
 
 
 @pytest.mark.req("SP-ASHIBA-018")

@@ -114,8 +114,15 @@ def _extract_recipe_archive(
         if isinstance(location, str) and location.startswith(("https://", "http://"))
         else Path(location)
     )
-    with archive.open("rb") as source:
-        observed = hashlib.file_digest(source, "sha256").hexdigest()
+    try:
+        with archive.open("rb") as source:
+            observed = hashlib.file_digest(source, "sha256").hexdigest()
+    except OSError:
+        raise AshibaError(
+            "read recipe archive",
+            f"cannot read the archive at recipes.location: {archive}",
+            "provide a readable archive at the declared location",
+        ) from None
     if observed != sha256.lower():
         raise AshibaError(
             "verify recipe archive",
@@ -375,6 +382,7 @@ def _recipe_folder(settings: Settings, conan: Conan, reference: str) -> Path:
 
 
 def _locked_recipes(settings: Settings) -> tuple[str, ...]:
+    names = settings.recipes.names
     try:
         lock = json.loads(settings.lockfile.read_text(encoding="utf-8"))
         if not isinstance(lock, dict):
@@ -399,7 +407,7 @@ def _locked_recipes(settings: Settings) -> tuple[str, ...]:
             "provide a readable Conan lockfile with pinned recipe revisions",
         ) from None
     selected = []
-    for name in settings.recipes.names:
+    for name in names:
         matches = list(dict.fromkeys(r for r in references if r.startswith(name + "/")))
         if not matches or any(
             not re.fullmatch(re.escape(name) + r"/[^#%\s]+#[^#%\s]+", r)
@@ -430,17 +438,19 @@ def _export_recipes(
     organization's recipe release format. Only names declared by the consumer
     are considered. The returned references include reused recipes.
     """
-    if settings.recipes is None:
+    recipes = settings.recipes
+    if recipes is None:
         return ()
     references = _locked_recipes(settings)
-    if settings.recipe_directory.is_dir():
-        for reference in references:
-            name = reference.split("/", 1)[0]
-            _export_locked_recipe(conan, settings.recipe_directory / name, reference)
-        return references
-    missing = [
-        reference for reference in references if not conan.recipe_cached(reference)
-    ]
+    missing = []
+    for reference in references:
+        name = reference.split("/", 1)[0]
+        if _export_recipe_if_present(
+            conan, settings.recipe_directory / name, reference
+        ):
+            continue
+        if not conan.recipe_cached(reference):
+            missing.append(reference)
     if not missing:
         return references
     try:
@@ -451,8 +461,8 @@ def _export_recipes(
             stage = Path(temporary)
             unpacked = stage / "unpacked"
             _extract_recipe_archive(
-                settings.recipes.location,
-                settings.recipes.sha256,
+                recipes.location,
+                recipes.sha256,
                 unpacked,
                 conan,
                 stage=stage,
@@ -461,7 +471,12 @@ def _export_recipes(
             for reference in missing:
                 name = reference.split("/", 1)[0]
                 folder = unpacked / "recipes" / name
-                _export_locked_recipe(conan, folder, reference)
+                if not _export_recipe_if_present(conan, folder, reference):
+                    raise AshibaError(
+                        "locate recipe",
+                        f"no recipe {name} in {folder}",
+                        "provide conanfile.py in the declared archive",
+                    )
     except OSError:
         raise AshibaError(
             "prepare recipes",
@@ -471,13 +486,19 @@ def _export_recipes(
     return references
 
 
-def _export_locked_recipe(conan: Conan, folder: Path, reference: str) -> None:
-    if not (folder / "conanfile.py").is_file():
+def _export_recipe_if_present(conan: Conan, folder: Path, reference: str) -> bool:
+    conanfile = folder / "conanfile.py"
+    # Path.is_file() can hide errors that must stop a fallback to the cache.
+    try:
+        os.stat(conanfile)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
         raise AshibaError(
-            "locate recipe",
-            f"no recipe {reference.split('/', 1)[0]} in {folder}",
-            "provide conanfile.py in the declared archive or bundled recipe directory",
-        )
+            "inspect recipe",
+            f"cannot inspect {conanfile}",
+            "check access permissions on the recipe file and its parent directories",
+        ) from None
     exported = conan.export_recipe(folder, reference)
     if exported != reference:
         raise AshibaError(
@@ -485,3 +506,4 @@ def _export_locked_recipe(conan: Conan, folder: Path, reference: str) -> None:
             f"exported {exported} differs from locked {reference}",
             "check the recipe contents; deliberately regenerate the lock if needed",
         )
+    return True
