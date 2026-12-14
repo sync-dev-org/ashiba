@@ -641,6 +641,77 @@ def test_extracted_sdist_preserves_profile_overrides_and_names(
     assert settings.consumer == project / "cpp"
 
 
+@pytest.mark.req("SP-ASHIBA-053")
+@pytest.mark.parametrize("neighbor", [False, True], ids=["absent", "matching"])
+def test_extracted_sdist_uses_its_bundled_baseline(tmp_path, neighbor):
+    """A baseline declared in the sdist resolves to the bundled file."""
+    project = tmp_path / "python"
+    write_project(project, extra='baseline = "../cpp/baseline.json"\n')
+    (project / "PKG-INFO").touch()
+    bundled = project / "cpp/baseline.json"
+    bundled.parent.mkdir()
+    bundled.write_text("{}")
+    if neighbor:
+        outside = tmp_path / "cpp/baseline.json"
+        outside.parent.mkdir()
+        outside.write_text("{}")
+
+    assert load_settings(project, environ={}).baseline == bundled
+
+
+@pytest.mark.req("SP-ASHIBA-053")
+@pytest.mark.req("SP-ASHIBA-012")
+def test_extracted_sdist_reports_a_missing_bundled_baseline(tmp_path):
+    """A baseline missing from the sdist names the setting and expected path."""
+    project = tmp_path / "python"
+    write_project(project, extra='baseline = "../cpp/baseline.json"\n')
+    (project / "PKG-INFO").touch()
+    outside = tmp_path / "cpp/baseline.json"
+    outside.parent.mkdir()
+    outside.write_text("{}")
+
+    with pytest.raises(SettingsError) as caught:
+        load_settings(project, environ={})
+    assert "baseline" in caught.value.reason
+    assert str(project / "cpp/baseline.json") in caught.value.reason
+    assert "sdist" in caught.value.next_action
+
+
+@pytest.mark.req("SP-ASHIBA-053")
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.parametrize("source", ["environment", "argument"])
+def test_extracted_sdist_preserves_baseline_overrides(tmp_path, source):
+    """A baseline supplied at runtime can still refer to the adjacent file."""
+    project = tmp_path / "python"
+    write_project(project, extra='baseline = "../cpp/baseline.json"\n')
+    (project / "PKG-INFO").touch()
+    outside = tmp_path / "cpp/baseline.json"
+    for path in (outside, project / "cpp/baseline.json"):
+        path.parent.mkdir()
+        path.write_text("{}")
+    environment = {"ASHIBA_BASELINE": "../cpp/baseline.json"}
+    overrides = {}
+    if source == "argument":
+        environment["ASHIBA_BASELINE"] = "missing.json"
+        overrides["baseline"] = "../cpp/baseline.json"
+
+    settings = load_settings(project, environ=environment, overrides=overrides)
+    assert settings.baseline == outside
+
+
+@pytest.mark.req("SP-ASHIBA-034")
+def test_checkout_uses_the_adjacent_baseline(tmp_path):
+    """A checkout prefers the declared adjacent baseline file."""
+    project = tmp_path / "python"
+    write_project(project, extra='baseline = "../cpp/baseline.json"\n')
+    outside = tmp_path / "cpp/baseline.json"
+    for path in (outside, project / "cpp/baseline.json"):
+        path.parent.mkdir()
+        path.write_text("{}")
+
+    assert load_settings(project, environ={}).baseline == outside
+
+
 @pytest.mark.req("SP-ASHIBA-034")
 @pytest.mark.parametrize("python", [True, False], ids=["checkout", "standalone"])
 def test_checkout_and_standalone_settings_use_the_adjacent_inputs(tmp_path, python):

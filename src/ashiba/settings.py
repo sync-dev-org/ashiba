@@ -192,7 +192,13 @@ def load_settings(
         mode=_choice(values.get("mode", "development"), "mode"),
         stage=_choice(values.get("stage", "all"), "stage"),
         output=_path(_text(values, "output"), root, "output", kind="directory"),
-        baseline=_optional_path(values, "baseline", root, "file"),
+        baseline=_optional_path(
+            values,
+            "baseline",
+            root,
+            "file",
+            from_sdist=from_sdist and "baseline" not in runtime_values,
+        ),
         conan_home=_optional_path(values, "conan-home", root, "directory"),
         package_storage=_optional_path(values, "package-storage", root, "directory"),
         remote_binaries=_boolean(
@@ -313,10 +319,19 @@ def _remote_names(value: object) -> tuple[str, ...]:
     return tuple(value)
 
 
-def _optional_path(values: dict, key: str, root: Path, kind: str) -> Path | None:
+def _optional_path(
+    values: dict, key: str, root: Path, kind: str, *, from_sdist: bool = False
+) -> Path | None:
     if key not in values:
         return None
-    return _path(_text(values, key), root, key, required=kind == "file", kind=kind)
+    return _path(
+        _text(values, key),
+        root,
+        key,
+        required=kind == "file",
+        kind=kind,
+        from_sdist=from_sdist,
+    )
 
 
 def _table(value: object, key: str) -> dict:

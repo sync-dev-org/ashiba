@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.13.0
+
+- Extracted Python sdists now resolve `[tool.ashiba]` `baseline` paths that
+  start with `..` only within the sdist. If the baseline is missing, ashiba
+  reports the setting and the path it checked. To migrate, include the baseline
+  in the sdist with the leading `..` components removed. For example, bundle
+  `../cpp/baseline.json` at `cpp/baseline.json`.
+
 ## 0.12.0
 
 - Extracted Python sdists now resolve `[tool.ashiba]` Conan input paths that
