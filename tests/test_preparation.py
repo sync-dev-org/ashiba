@@ -1063,6 +1063,109 @@ def conan_home_operation(request, conan_home_settings, tmp_path):
     )
 
 
+@pytest.fixture
+def conan_home_arguments(monkeypatch):
+    """Observe the home passed to real Conan processes without retaining secrets."""
+    homes = []
+    real_run = subprocess.run
+
+    def run(command, **kwargs):
+        if not isinstance(command, str) and Path(command[0]).stem == "conan":
+            homes.append(kwargs["env"]["CONAN_HOME"])
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    return homes
+
+
+def conan_reported_storage(run_conan, environment):
+    report = run_conan(
+        ["conan", "config", "show", "core.cache:storage_path", "--format=json"],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return Path(json.loads(report.stdout)["core.cache:storage_path"]).resolve()
+
+
+@pytest.mark.req("SP-ASHIBA-051")
+@pytest.mark.req("SP-ASHIBA-058")
+@pytest.mark.req("SP-ASHIBA-062")
+@pytest.mark.parametrize("tilde", [False, True], ids=["absolute", "tilde"])
+def test_conan_home_keeps_the_trailing_separator_and_package_storage(
+    conan_home_operation, conan_home_arguments, tmp_path, run_conan, tilde
+):
+    """Home lookup, preparation and extraction open the same cache as direct Conan."""
+    home = tmp_path / "recipe cache"
+    home.mkdir()
+    (home / "global.conf").write_text(
+        "core.cache:storage_path={{ conan_home_folder }}-packages\n", encoding="utf-8"
+    )
+    expanded = f"{home}{os.sep}"
+    environment = {
+        **os.environ,
+        "HOME": str(tmp_path),
+        "USERPROFILE": str(tmp_path),
+        "CONAN_HOME": f"~{os.sep}{home.name}{os.sep}" if tilde else expanded,
+    }
+
+    conan_home_operation(environment)
+
+    assert conan_home_arguments and set(conan_home_arguments) == {expanded}
+    storage = home / "-packages"
+    assert (storage / "cache.sqlite3").is_file()
+    assert conan_reported_storage(run_conan, environment) == storage.resolve()
+
+
+@pytest.mark.req("SP-ASHIBA-051")
+@pytest.mark.req("SP-ASHIBA-062")
+@pytest.mark.parametrize("source", ["conan-home", "ASHIBA_CONAN_HOME"])
+def test_configured_conan_home_keeps_the_symlink_and_package_storage(
+    conan_home_settings, conan_home_arguments, tmp_path, run_conan, source
+):
+    """The settings keep the symlink, and Conan runs only with a verifiable target."""
+    target = conan_home_settings.conan_home
+    target.mkdir()
+    (target / "global.conf").write_text(
+        "core.cache:storage_path={{ conan_home_folder }}-packages\n", encoding="utf-8"
+    )
+    alias = tmp_path / "cache alias"
+    alias.symlink_to(target, target_is_directory=True)
+    environment = {**os.environ, "CONAN_HOME": str(tmp_path / "lower priority home")}
+    if source == "conan-home":
+        configuration = tmp_path / "ashiba.toml"
+        with configuration.open("a", encoding="utf-8") as stream:
+            stream.write(f"conan-home = {json.dumps(alias.name)}\n")
+    else:
+        environment[source] = str(alias)
+    settings = load_settings(tmp_path, environ=environment)
+    settings = replace(settings, mode="offline", stage="recipes")
+
+    verified = preparation.check_conan_home(settings, environ=environment)
+    result = preparation.prepare(settings, environ=environment)
+
+    assert conan_home_arguments and set(conan_home_arguments) == {str(alias)}
+    assert verified == result.conan_home == alias
+    storage = tmp_path / "cache alias-packages"
+    assert (storage / "cache.sqlite3").is_file()
+    assert result.package_storage == storage.resolve()
+    assert result.package_storage == conan_reported_storage(
+        run_conan, {**environment, "CONAN_HOME": str(alias)}
+    )
+
+    conan_home_arguments.clear()
+    alias.unlink()
+    invalid_target = tmp_path / "cache\ufffdname"
+    alias.symlink_to(invalid_target, target_is_directory=True)
+
+    with pytest.raises(AshibaError, match="cannot verify the Conan home"):
+        preparation.check_conan_home(settings, environ=environment)
+
+    assert conan_home_arguments == []
+    assert not invalid_target.exists()
+
+
 @pytest.mark.req("SP-ASHIBA-058")
 def test_conan_home_tilde_uses_the_child_environments_user_home(
     conan_home_operation, tmp_path

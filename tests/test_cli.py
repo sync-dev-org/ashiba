@@ -92,6 +92,36 @@ def test_command_reports_the_home_mismatch_before_configuring_cache(
     assert not (project / "file-out").exists()
 
 
+@pytest.mark.req("SP-ASHIBA-033")
+@pytest.mark.req("SP-ASHIBA-062")
+def test_command_stages_keep_the_storage_for_the_same_conan_home(
+    project, monkeypatch, capsys
+):
+    """Both stages use the cache selected by the original CONAN_HOME spelling."""
+    monkeypatch.chdir(project)
+    home = project / "home"
+    home.mkdir()
+    monkeypatch.setenv("CONAN_HOME", f"{home}{os.sep}")
+    configuration = project / "ashiba.toml"
+    original = configuration.read_text(encoding="utf-8")
+    configuration.write_text(
+        original.replace('conan-home = "file-home"\n', "").replace(
+            'package-storage = "file-packages"\n', ""
+        ),
+        encoding="utf-8",
+    )
+    template = "core.cache:storage_path={{ conan_home_folder }}-packages\n"
+    conf = home / "global.conf"
+    conf.write_text(template, encoding="utf-8")
+
+    for stage in ("fetch", "install"):
+        assert cli.main(["prepare", "--offline", "--stage", stage]) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert Path(report["package_storage"]) == (home / "-packages").resolve()
+        assert report["conan_home"] == str(home)
+    assert conf.read_text(encoding="utf-8") == template
+
+
 @pytest.mark.req("SP-ASHIBA-050")
 @pytest.mark.parametrize("generator", [None, "Ninja Multi-Config"])
 def test_command_preserves_the_msvc_consumers_generator(project, generator, capsys):

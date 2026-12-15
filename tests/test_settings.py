@@ -38,6 +38,26 @@ output = "out"
     return config
 
 
+@pytest.mark.req("SP-ASHIBA-062")
+@pytest.mark.parametrize("source", ["conan-home", "ASHIBA_CONAN_HOME"])
+def test_conan_home_setting_keeps_a_symlink_in_a_relative_path(tmp_path, source):
+    """Relative file and environment settings keep the alias under the project."""
+    cache_root = tmp_path / "cache root"
+    home = cache_root / "home"
+    home.mkdir(parents=True)
+    alias = tmp_path / "cache alias"
+    alias.symlink_to(cache_root, target_is_directory=True)
+    relative = "cache alias/home"
+    extra = f"conan-home = {json.dumps(relative)}\n" if source == "conan-home" else ""
+    config = write_project(tmp_path, extra=extra)
+    environ = {source: relative} if source == "ASHIBA_CONAN_HOME" else {}
+
+    settings = load_settings(config, environ=environ)
+
+    assert settings.conan_home == alias / "home"
+    assert settings.conan_home.samefile(home)
+
+
 @pytest.mark.req("SP-ASHIBA-014")
 @pytest.mark.req("SP-ASHIBA-017")
 @pytest.mark.parametrize("external", [False, True], ids=["table", "file"])

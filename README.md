@@ -17,7 +17,7 @@ requirements and put the wrapper on `backend-path`:
 
 ```toml
 [build-system]
-requires = ["ashiba==0.18.0", "conan==2.34.0"]
+requires = ["ashiba==0.19.0", "conan==2.34.0"]
 build-backend = "backend"
 backend-path = ["_build"]
 
@@ -722,7 +722,7 @@ for their public sources. Check `restore.json` from `fetch` and
 Install the tools for a standalone C++ project, then prepare its `ashiba.toml`:
 
 ```sh
-uv tool install ashiba==0.18.0
+uv tool install ashiba==0.19.0
 uv tool install conan==2.34.0
 ashiba prepare . --purpose cpp --stage all
 ```
@@ -770,7 +770,10 @@ declaration path that starts with `..`, ashiba looks only inside the sdist when
 an operation uses the declaration.
 
 Without an explicit Conan home, preparation uses `CONAN_HOME` if set, otherwise
-`output/home`. If you select a home through `conan-home` or `CONAN_HOME` and omit
+`output/home`. Ashiba expands `~` in `CONAN_HOME` and passes the resulting
+absolute path to Conan with any trailing separators intact. For an explicit home
+from `conan-home`, `ASHIBA_CONAN_HOME`, or `--conan-home`, ashiba passes the
+absolute path with its symlinks intact. If you select a home and omit
 `package-storage`, ashiba uses the storage that Conan reports for that home.
 Conan defaults to `<home>/p` when it has no `core.cache:storage_path` setting.
 Ashiba preserves that home's `global.conf`, including its modification time.
@@ -797,7 +800,8 @@ home = check_conan_home(settings)
 ```
 
 Use the same settings, environment, and working directory for the subsequent
-preparation. To supply a custom environment, pass the mapping as `environ`
+preparation. The returned `Path` identifies the directory and omits any
+trailing separators. To supply a custom environment, pass the mapping as `environ`
 to `load_settings`, `check_conan_home`, and `prepare`. The wrapper check
 performs the version and home checks and raises `AshibaError` if they fail.
 Conan's `config home` can initialize `global.conf` in an empty Conan home.
@@ -812,7 +816,11 @@ check and shows how to correct the setting or select another home. The error
 also gives the CLI installation command in case the home configuration is valid.
 Use a shared Conan home sequentially.
 
-Reuse the paths returned by the first stage when splitting preparation:
+Use the same `CONAN_HOME` or the same explicit home setting for every stage.
+If `CONAN_HOME` ends with a separator, passing the reported `conan_home` as
+`conan-home` in a later stage drops that separator. This can change the value
+of `{{ conan_home_folder }}` and the package storage. The following commands
+select the same explicit home and package storage for both stages.
 
 ```sh
 ashiba prepare . --stage fetch --conan-home build/cache/home --package-storage build/cache/packages

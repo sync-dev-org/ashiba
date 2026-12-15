@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.19.0
+
+- Preserve trailing path separators when passing `CONAN_HOME` to Conan,
+  including after expanding `~`.
+- Pass explicit Conan homes to Conan with their symlinks intact. A home selected
+  through a symlink can use a different package storage path, for example when
+  `global.conf` uses `{{ conan_home_folder }}`. To keep an existing cache,
+  explicitly set `package-storage` to its location, or rebuild the cache once
+  at the new location.
+
 ## 0.18.0
 
 - Add `ashiba.build.supplied_toolchain(hook, config_settings=None)` so wrappers

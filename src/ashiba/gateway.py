@@ -351,30 +351,30 @@ class Conan:
     _output: Path
 
     @staticmethod
-    def validate_home(home: Path, source: str) -> None:
+    def validate_home(home: str | Path, source: str) -> None:
         """Reject an unverifiable home before even --version can create it."""
-        if _INVALID_HOME_CHARACTER.search(str(home)):
+        value = str(home)
+        if _INVALID_HOME_CHARACTER.search(value):
             raise AshibaError(
                 "select Conan home",
-                f"cannot verify the Conan home from {source} ({str(home)!a})",
+                f"cannot verify the Conan home from {source} ({value!a})",
                 f"set {source} to a single-line UTF-8 path without NUL or U+FFFD",
             )
 
     @staticmethod
     def home_from_environment(
         environment: Mapping[str, str], *, allow_invalid: bool = False
-    ) -> Path | None:
-        """Read CONAN_HOME as Conan would see it in the child environment."""
+    ) -> str | None:
+        """Expand and validate CONAN_HOME while preserving its path spelling."""
         value = environment.get("CONAN_HOME")
         if value is None:
             return None
         if value.startswith("~"):
             value = _expand_conan_home(value, environment)
-        home = Path(value)
-        if home.is_absolute():
+        if Path(value).is_absolute():
             if not allow_invalid:
-                Conan.validate_home(home, "CONAN_HOME")
-            return home
+                Conan.validate_home(value, "CONAN_HOME")
+            return value
         if allow_invalid:
             return None
         raise AshibaError(
@@ -1016,13 +1016,14 @@ def checked_conan(
         user_home = Path(
             environment.get("HOME") or environment.get("USERPROFILE") or Path.home()
         )
+        selected = user_home / ".conan2"
         if not os.access(user_home, os.W_OK):
-            home = output.resolve() / "home"
-        selected = home or user_home / ".conan2"
+            selected = output.resolve() / "home"
+            home = str(selected)
     else:
-        selected = home
+        selected = Path(home)
     if home is not None:
-        environment["CONAN_HOME"] = str(home)
+        environment["CONAN_HOME"] = home
     # Conan opens the home's package storage even to print its version.
     result = _execute(
         [command, "--version"],

@@ -335,7 +335,9 @@ def _load_settings(
             "file",
             from_sdist=from_sdist and "baseline" not in runtime_values,
         ),
-        conan_home=_optional_path(values, "conan-home", root, "directory"),
+        conan_home=_optional_path(
+            values, "conan-home", root, "directory", preserve_symlinks=True
+        ),
         package_storage=_optional_path(values, "package-storage", root, "directory"),
         remote_binaries=_boolean(
             values.get("remote-binaries", False), "remote-binaries"
@@ -460,7 +462,13 @@ def _conan_executable(values: Mapping[str, object]) -> Path | None:
 
 
 def _optional_path(
-    values: dict, key: str, root: Path, kind: str, *, from_sdist: bool = False
+    values: dict,
+    key: str,
+    root: Path,
+    kind: str,
+    *,
+    from_sdist: bool = False,
+    preserve_symlinks: bool = False,
 ) -> Path | None:
     if key not in values:
         return None
@@ -471,6 +479,7 @@ def _optional_path(
         required=kind == "file",
         kind=kind,
         from_sdist=from_sdist,
+        preserve_symlinks=preserve_symlinks,
     )
 
 
@@ -588,9 +597,11 @@ def _path(
     kind: str | None = None,
     from_sdist: bool = False,
     from_override: bool = False,
+    preserve_symlinks: bool = False,
 ) -> Path:
     try:
         relative = Path(value)
+        candidate = root / relative
         parts = relative.parts
         bundled = None
         if required and not from_override and parts[:1] == ("..",):
@@ -605,7 +616,7 @@ def _path(
                     "include the input in the sdist",
                 )
         else:
-            resolved = (root / relative).resolve()
+            resolved = candidate.resolve()
             if bundled is not None and not _exists(resolved):
                 fallback = bundled.resolve()
                 if _exists(fallback):
@@ -631,7 +642,7 @@ def _path(
                     f"{key} parent is not a directory: {parent}",
                     f"set {key} to a path below an existing directory",
                 )
-        return resolved
+        return candidate.absolute() if preserve_symlinks else resolved
     except (ValueError, OSError, RuntimeError) as error:
         raise SettingsError(
             "read settings",

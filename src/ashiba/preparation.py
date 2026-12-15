@@ -181,36 +181,36 @@ def _conan_paths(
     environment: Mapping[str, str],
     *,
     allow_invalid_home: bool = False,
-) -> tuple[Path, Path | None]:
+) -> tuple[str, Path | None]:
     storage = settings.package_storage
     if settings.conan_home is not None:
-        home = settings.conan_home
+        home = settings.conan_home.absolute()
         source = "conan-home or ASHIBA_CONAN_HOME"
     else:
-        home = Conan.home_from_environment(
+        environment_home = Conan.home_from_environment(
             environment, allow_invalid=allow_invalid_home
         )
-        if home is not None:
-            return home, storage
+        if environment_home is not None:
+            return environment_home, storage
         home = settings.output / "home"
         source = "output"
         if storage is None:
             storage = settings.output / "packages"
     if allow_invalid_home:
-        return home.resolve(), storage
-    # A NUL would fail in resolve() itself. A symlink can also introduce
-    # characters that only appear in the path we actually pass to Conan.
+        return str(home.resolve()), storage
+    # A NUL fails in resolve(), and a symlink target can introduce characters
+    # that are absent from the supplied path.
     Conan.validate_home(home, source)
     resolved = home.resolve()
     if resolved != home:
         Conan.validate_home(resolved, source)
-    return resolved, storage
+    return str(resolved if settings.conan_home is None else home), storage
 
 
 def _checked_conan_for_home(
-    settings: Settings, environment: dict[str, str], home: Path
+    settings: Settings, environment: dict[str, str], home: str
 ) -> Conan:
-    environment["CONAN_HOME"] = str(home)
+    environment["CONAN_HOME"] = home
     conan = checked_conan(
         settings.conan_version,
         settings.output,
@@ -226,6 +226,8 @@ def _checked_conan_for_home(
             action,
         )
     try:
+        # .conanrc can spell the same directory through an alias. Compare
+        # directory identity to catch different homes and disappearing paths.
         if actual.samefile(home):
             return conan
     except (OSError, RuntimeError, ValueError):
@@ -245,11 +247,15 @@ def _checked_conan_for_home(
 def check_conan_home(
     settings: Settings, *, environ: Mapping[str, str] | None = None
 ) -> Path:
-    """Return the absolute Conan home verified under preparation's conditions."""
+    """Return the absolute Conan home verified under preparation's conditions.
+
+    Use the same CONAN_HOME or ashiba home setting for preparation. The returned
+    Path omits trailing separators, which can affect Conan's cache configuration.
+    """
     environment = dict(os.environ if environ is None else environ)
     home, _ = _conan_paths(settings, environment)
     _checked_conan_for_home(settings, environment, home)
-    return home
+    return Path(home)
 
 
 def prepare(
@@ -260,14 +266,17 @@ def prepare(
 ) -> PreparationResult:
     """Run the selected preparation stage without modifying the caller's environment.
 
-    Pass the result's conan_home and package_storage as inputs to a later stage.
+    Use the same CONAN_HOME or ashiba home setting for every stage. The result's
+    conan_home is a Path, so using it as conan-home drops any trailing separator
+    in CONAN_HOME and can change Conan's cache configuration.
     A supplied toolchain skips all Conan operations. Recipes and fetch return
     no toolchain; install/all return the consumer's generated CMake toolchain.
     """
     environment = dict(os.environ if environ is None else environ)
-    home, storage = _conan_paths(
+    selected_home, storage = _conan_paths(
         settings, environment, allow_invalid_home=toolchain is not None
     )
+    home = Path(selected_home)
     if toolchain is not None:
         return PreparationResult(
             settings.output,
@@ -298,7 +307,7 @@ def prepare(
                 "set binaries to the archive declaration and select baseline "
                 "with --baseline or ASHIBA_BASELINE",
             )
-    conan = _checked_conan_for_home(settings, environment, home)
+    conan = _checked_conan_for_home(settings, environment, selected_home)
     try:
         settings.output.mkdir(parents=True, exist_ok=True)
     except OSError:
