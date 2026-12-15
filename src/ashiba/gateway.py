@@ -887,14 +887,32 @@ def checked_conan(
     output: Path,
     *,
     environ: Mapping[str, str] | None = None,
+    executable: Path | None = None,
+    executable_label: str = "conan-executable override",
 ) -> Conan:
-    """Prepare the process environment and check the consumer's exact CLI pin."""
+    """Check the exact CLI pin and use the caller's input label in diagnostics."""
     environment = _dependency_environment(os.environ if environ is None else environ)
     environment["PYTHONIOENCODING"] = "utf-8"
-    action = f"install the pinned CLI with: uv tool install conan=={version}"
-    executable = shutil.which("conan", path=environment.get("PATH", os.defpath))
+    operation = "check Conan version"
     if executable is None:
-        raise AshibaError("check Conan version", "Conan CLI is unavailable", action)
+        action = f"install the pinned CLI with: uv tool install conan=={version}"
+        command = shutil.which("conan", path=environment.get("PATH", os.defpath))
+        if command is None:
+            raise AshibaError(operation, "Conan CLI is unavailable", action)
+    else:
+        command = str(executable)
+        action = (
+            f"set the {executable_label} ({executable}) to the absolute path "
+            f"of a working Conan {version} executable"
+        )
+        if not executable.is_absolute():
+            raise AshibaError(operation, "Conan executable path is relative", action)
+        try:
+            available = executable.is_file()
+        except OSError:
+            available = False
+        if not available:
+            raise AshibaError(operation, "Conan executable file is unavailable", action)
     if _WINDOWS:
         # Wrappers such as Meson's meson.cmd start "python" from PATH. Put it first
         # because a Microsoft Store alias named python.exe may already be there.
@@ -913,7 +931,7 @@ def checked_conan(
             home.mkdir(parents=True, exist_ok=True)
         except OSError:
             raise AshibaError(
-                "check Conan version",
+                operation,
                 "cannot create Conan home",
                 "make CONAN_HOME or the preparation output directory writable",
             ) from None
@@ -921,15 +939,15 @@ def checked_conan(
     # Conan opens the home's package storage even to print its version.
     selected = Path(environment.get("CONAN_HOME") or home / ".conan2")
     result = _execute(
-        [executable, "--version"],
+        [command, "--version"],
         environment,
-        "check Conan version",
+        operation,
         f"{_storage_action(selected)}; if the home configuration is valid, {action}",
     )
     if result.stdout.strip() != f"Conan version {version}":
         raise AshibaError(
-            "check Conan version",
+            operation,
             f"Conan CLI does not match pinned version {version}",
             action,
         )
-    return Conan(executable, MappingProxyType(environment), output.resolve())
+    return Conan(command, MappingProxyType(environment), output.resolve())

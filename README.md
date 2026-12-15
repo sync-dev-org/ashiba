@@ -17,7 +17,7 @@ requirements and put the wrapper on `backend-path`:
 
 ```toml
 [build-system]
-requires = ["ashiba==0.16.0", "conan==2.34.0"]
+requires = ["ashiba==0.17.0", "conan==2.34.0"]
 build-backend = "backend"
 backend-path = ["_build"]
 
@@ -146,6 +146,16 @@ build_wheel = backend.build_wheel
 build_editable = backend.build_editable
 build_sdist = backend.build_sdist
 ```
+
+If your wrapper selects the Conan CLI, pass its absolute path as a `str` or
+`Path` in `load_settings(".", overrides={"conan-executable": conan_path})`.
+Ashiba uses that executable for the version check, home lookup, dependency
+preparation, and binary restoration without searching `PATH`. A relative path,
+missing executable, launch failure, or version mismatch stops preparation.
+Correct the override to point to a working executable of the pinned version.
+When you omit the override, ashiba looks for `conan` on the child process's
+`PATH`. For archive extraction, pass the same absolute path as
+`extract_recipe_archive(..., conan_executable=Path(conan_path))`.
 
 `Settings` and `PreparationResult` are also exported by `ashiba.build` for type
 annotations. `PreparationResult` exposes `output`, `toolchain`, `environment`,
@@ -347,6 +357,8 @@ are relative to the current working directory; resolve paths from declarations
 stored elsewhere relative to the declaration file before calling. Pass the
 consumer's pinned Conan version and, optionally, an `environ` mapping. GitHub
 Release asset API URLs use the same `gh` authentication as `prepare`.
+Pass `conan_executable` as an absolute `Path` to use a specific Conan CLI for
+both the version check and any download that Conan performs.
 
 The destination must be absent or an empty directory. A checksum mismatch leaves
 it without extracted files, and an occupied destination is rejected before any
@@ -668,7 +680,7 @@ for their public sources. Check `restore.json` from `fetch` and
 Install the tools for a standalone C++ project, then prepare its `ashiba.toml`:
 
 ```sh
-uv tool install ashiba==0.16.0
+uv tool install ashiba==0.17.0
 uv tool install conan==2.34.0
 ashiba prepare . --purpose cpp --stage all
 ```
@@ -699,8 +711,10 @@ Priority is **command arguments > environment variables > selected purpose's
 platform settings > selected purpose settings > base platform settings > base
 file settings**. `load_settings(project, *, purpose="wheel",
 overrides=None, environ=None)` accepts the nine hyphenated TOML names in the
-table plus `lockfile` and `recipes`. Python overrides take precedence over
-environment variables. The `lockfile` and `recipes` overrides are Python-only.
+table plus `lockfile`, `recipes`, and `conan-executable`. Python overrides take
+precedence over environment variables. `lockfile` and `recipes` can be configured
+in the project file or overridden in Python. `conan-executable` is available
+exclusively through Python.
 Pass `purpose` directly to `load_settings`.
 
 Pass a file path for `lockfile` and a JSON or TOML file path or declaration

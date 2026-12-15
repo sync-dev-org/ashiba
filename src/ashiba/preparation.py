@@ -66,6 +66,7 @@ def extract_recipe_archive(
     *,
     conan_version: str,
     environ: Mapping[str, str] | None = None,
+    conan_executable: Path | None = None,
 ) -> Path:
     """Verify and extract recipes into a caller-owned, absent or empty directory.
 
@@ -73,6 +74,7 @@ def extract_recipe_archive(
     the same download authentication as prepare. The returned destination keeps
     the archive's recipes/<name>/ tree for the caller to inspect, edit or export;
     this operation neither reads a consumer lock nor exports recipes.
+    Pass an absolute ``conan_executable`` path to use a specific Conan CLI.
     """
     try:
         if destination.exists() and (
@@ -88,7 +90,13 @@ def extract_recipe_archive(
             prefix=".recipes-", dir=destination.parent
         ) as temporary:
             stage = Path(temporary)
-            conan = checked_conan(conan_version, stage, environ=environ)
+            conan = checked_conan(
+                conan_version,
+                stage,
+                environ=environ,
+                executable=conan_executable,
+                executable_label="conan_executable keyword argument",
+            )
             _extract_recipe_archive(
                 location, sha256, destination, conan, stage=stage, environ=environ
             )
@@ -180,7 +188,12 @@ def _checked_conan_for_home(
     settings: Settings, environment: dict[str, str], home: Path
 ) -> Conan:
     environment["CONAN_HOME"] = str(home)
-    conan = checked_conan(settings.conan_version, settings.output, environ=environment)
+    conan = checked_conan(
+        settings.conan_version,
+        settings.output,
+        environ=environment,
+        executable=settings.conan_executable,
+    )
     actual = conan.effective_home()
     action = "align conan-home, ASHIBA_CONAN_HOME, CONAN_HOME and .conanrc, then retry"
     if actual is None:

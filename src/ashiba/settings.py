@@ -49,7 +49,7 @@ _BUILD_CHOICES = (
     "package-storage",
     "remote-binaries",
 )
-_OVERRIDE_KEYS = {*_BUILD_CHOICES, "lockfile", "recipes"}
+_OVERRIDE_KEYS = {*_BUILD_CHOICES, "lockfile", "recipes", "conan-executable"}
 _KEYS = {
     "consumer",
     "lockfile",
@@ -195,6 +195,7 @@ class Settings:
     package_storage: Path | None = None
     remote_binaries: bool = False
     remotes: tuple[str, ...] = ("conancenter",)
+    conan_executable: Path | None = None
 
     @property
     def recipe_directory(self) -> Path:
@@ -212,7 +213,8 @@ def load_settings(
     """Read a project directory or an explicit configuration file without writing.
 
     ``overrides`` uses the TOML key names for build choices, lockfile and recipes.
-    Override paths are relative to the config directory. Archive locations in
+    The Python-only ``conan-executable`` override takes an absolute path. Other
+    override paths are relative to the config directory. Archive locations in
     external declarations are relative to the declaration file. Recipe
     declarations are read when their contents are needed.
     """
@@ -326,6 +328,7 @@ def _load_settings(
             values.get("remote-binaries", False), "remote-binaries"
         ),
         remotes=_remote_names(values.get("remotes", ["conancenter"])),
+        conan_executable=_conan_executable(values),
     )
 
 
@@ -423,6 +426,20 @@ def _remote_names(value: object) -> tuple[str, ...]:
             "list the Conan remote names to use in remotes",
         )
     return tuple(value)
+
+
+def _conan_executable(values: Mapping[str, object]) -> Path | None:
+    key = "conan-executable"
+    if key not in values:
+        return None
+    value = values[key]
+    action = f"set {key} in the Python overrides to the absolute path to Conan"
+    if not isinstance(value, (str, Path)):
+        _fail(f"{key} must be a string or Path", action)
+    executable = Path(value)
+    if not executable.is_absolute():
+        _fail(f"{key} is not an absolute path: {value}", action)
+    return executable
 
 
 def _optional_path(

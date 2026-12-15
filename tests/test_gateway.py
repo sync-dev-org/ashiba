@@ -417,6 +417,71 @@ def test_unavailable_cli_shows_the_pinned_install_command_before_fetching(
     assert bool(calls) != missing
 
 
+@pytest.mark.req("SP-ASHIBA-057")
+@pytest.mark.req("SP-ASHIBA-040")
+def test_selected_conan_bypasses_path_lookup_and_runs_the_failure_probe(
+    tmp_path, environment, monkeypatch, selected_conan_with_path_decoy
+):
+    """Version, failed install and its home probe use the exact selected path."""
+    selected, search_path, decoy_ran = selected_conan_with_path_decoy
+    environment["PATH"] = search_path
+    calls = []
+    real_run = subprocess.run
+
+    def run(command, **kwargs):
+        calls.append(command)
+        return real_run(command, **kwargs)
+
+    def reject_lookup(*args, **kwargs):
+        pytest.fail("an explicitly selected Conan must bypass PATH lookup")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(shutil, "which", reject_lookup)
+    conan = gateway.checked_conan(
+        VERSION, tmp_path / "out", environ=environment, executable=selected
+    )
+    with pytest.raises(AshibaError) as caught:
+        conan.install(
+            (str(tmp_path / "missing-consumer"), "--no-remote"), tmp_path, offline=True
+        )
+    assert caught.value.operation == "install dependencies"
+    assert [call[1] for call in calls] == ["--version", "install", "config"]
+    assert calls[-1][1:] == ["config", "home"]
+    assert all(call[0] == str(selected) for call in calls)
+    assert not decoy_ran.exists()
+
+
+@pytest.mark.req("SP-ASHIBA-007")
+@pytest.mark.req("SP-ASHIBA-057")
+@pytest.mark.parametrize("problem", ["relative", "missing", "unlaunchable", "version"])
+def test_unusable_selected_conan_reports_the_supplied_path_without_fallback(
+    tmp_path, environment, selected_conan_with_path_decoy, problem
+):
+    """An unusable explicit selection fails even with a matching Conan on PATH."""
+    installed, search_path, decoy_ran = selected_conan_with_path_decoy
+    environment["PATH"] = search_path
+    selected = tmp_path / "selected-conan.exe"
+    version = VERSION
+    if problem == "relative":
+        selected = Path(selected.name)
+    elif problem == "unlaunchable":
+        selected.write_text("This file is not a runnable program.\n", encoding="utf-8")
+    elif problem == "version":
+        selected, version = installed, "9.9.9"
+
+    with pytest.raises(AshibaError) as caught:
+        gateway.checked_conan(
+            version, tmp_path / "out", environ=environment, executable=selected
+        )
+    assert caught.value.operation == "check Conan version"
+    assert str(selected) in str(caught.value)
+    assert "conan-executable" in caught.value.next_action
+    assert "uv tool install" not in caught.value.next_action
+    if problem == "version":
+        assert f"pinned version {version}" in caught.value.reason
+    assert not decoy_ran.exists()
+
+
 @pytest.mark.req("SP-ASHIBA-012")
 def test_unusable_storage_in_the_default_home_names_that_homes_configuration(
     tmp_path, environment

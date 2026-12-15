@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -78,6 +79,31 @@ def python_command():
         return command
 
     return write
+
+
+@pytest.fixture
+def selected_conan_with_path_decoy(tmp_path, python_command):
+    """Use the pinned Conan alongside a PATH entry that passes its version check."""
+    installed = shutil.which("conan")
+    assert installed is not None
+    selected = Path(installed)
+    directories = []
+    if os.name != "nt":
+        # A colon is valid in a POSIX directory name but separates PATH entries.
+        selected = tmp_path / "tools:local" / "conan"
+        selected.parent.mkdir()
+        selected.symlink_to(installed)
+        directories.append(str(selected.parent))
+    decoy_ran = tmp_path / "decoy-ran"
+    decoy = python_command(
+        tmp_path / "decoy",
+        "conan",
+        "from pathlib import Path\n"
+        f"Path({str(decoy_ran)!r}).touch()\n"
+        "print('Conan version 2.34.0')\n",
+    )
+    directories.extend((str(decoy.parent), os.environ["PATH"]))
+    return selected, os.pathsep.join(directories), decoy_ran
 
 
 @pytest.fixture

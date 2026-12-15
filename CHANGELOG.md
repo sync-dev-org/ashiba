@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.17.0
+
+- Python wrappers can select a Conan executable by absolute path with the
+  `conan-executable` override in `load_settings`. Ashiba uses that file for the
+  version and home checks, dependency preparation, and binary restoration
+  without searching `PATH`. `extract_recipe_archive` accepts the same path
+  through its `conan_executable` keyword.
+
 ## 0.16.0
 
 - Add `ashiba.build.check_conan_home(settings, *, environ=None)` so wrappers

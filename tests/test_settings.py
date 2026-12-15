@@ -124,6 +124,39 @@ def test_environment_cannot_override_lock_or_recipe_declaration(tmp_path):
     assert settings.recipes.location == "https://example.invalid/default.tgz"
 
 
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-057")
+@pytest.mark.parametrize("python", [True, False], ids=["pyproject", "standalone"])
+@pytest.mark.parametrize("as_path", [False, True], ids=["string", "path"])
+def test_only_wrapper_overrides_select_the_conan_executable(tmp_path, python, as_path):
+    """Only Python overrides accept this key, as a string or Path."""
+    config = write_project(tmp_path, python=python)
+    selected = tmp_path / "selected conan"
+    overrides = {"conan-executable": selected if as_path else str(selected)}
+    environment = {"ASHIBA_CONAN_EXECUTABLE": str(tmp_path / "environment conan")}
+
+    settings = load_settings(config, overrides=overrides, environ=environment)
+    assert settings.conan_executable == selected
+    assert load_settings(config, environ=environment).conan_executable is None
+
+    with config.open("a", encoding="utf-8") as file:
+        file.write(f"conan-executable = {json.dumps(str(tmp_path / 'file conan'))}\n")
+    with pytest.raises(SettingsError, match="unknown setting conan-executable"):
+        load_settings(config, overrides=overrides, environ=environment)
+
+
+@pytest.mark.req("SP-ASHIBA-057")
+def test_relative_conan_executable_override_explains_how_to_fix_it(tmp_path):
+    """A relative executable is rejected before it can be used for preparation."""
+    config = write_project(tmp_path)
+    selected = Path("tools") / "conan"
+    with pytest.raises(SettingsError) as caught:
+        load_settings(config, overrides={"conan-executable": selected}, environ={})
+    assert str(selected) in caught.value.reason
+    assert "conan-executable" in caught.value.next_action
+    assert "absolute" in caught.value.next_action
+
+
 @pytest.mark.req("SP-ASHIBA-017")
 @pytest.mark.req("SP-ASHIBA-054")
 def test_wrapper_can_replace_or_clear_the_unread_recipe_declaration(tmp_path):

@@ -1208,6 +1208,72 @@ build_wheel = backend.build_wheel
 
 
 @pytest.mark.req("SP-ASHIBA-017")
+@pytest.mark.req("SP-ASHIBA-055")
+@pytest.mark.req("SP-ASHIBA-057")
+def test_wrapper_home_check_and_wheel_use_the_selected_conan(
+    native_project, tmp_path, monkeypatch, selected_conan_with_path_decoy
+):
+    """A Python wrapper's home lookup and build hook use the same selected CLI."""
+    selected, search_path, decoy_ran = selected_conan_with_path_decoy
+    monkeypatch.setenv("PATH", search_path)
+    settings = build.load_settings(
+        native_project, overrides={"conan-executable": selected}
+    )
+    calls = observe_processes(monkeypatch)
+    assert build.check_conan_home(settings) == tmp_path / "home"
+    assert calls == [[str(selected), "--version"], [str(selected), "config", "home"]]
+    output = tmp_path / "dist"
+    wheel = build.Backend(settings=settings).build_wheel(
+        str(output), {"wheel.cmake": "false"}
+    )
+    assert (output / wheel).is_file()
+    commands = [c for c in calls if isinstance(c, list) and Path(c[0]).stem == "conan"]
+    assert all(c[0] == str(selected) for c in commands)
+    assert sum(c[1] == "install" for c in commands) == 1
+    assert not decoy_ran.exists()
+
+
+@pytest.mark.req("SP-ASHIBA-057")
+@pytest.mark.parametrize("problem", ["relative", "missing", "unlaunchable", "version"])
+def test_extract_recipe_archive_names_the_argument_to_fix(
+    tmp_path, selected_conan_with_path_decoy, problem
+):
+    """The public archive API names its executable argument in the correction."""
+    installed, search_path, decoy_ran = selected_conan_with_path_decoy
+    selected = tmp_path / "selected-conan.exe"
+    version = "2.34.0"
+    if problem == "relative":
+        selected = Path(selected.name)
+    elif problem == "unlaunchable":
+        selected.write_text("This file is not executable.\n", encoding="utf-8")
+    elif problem == "version":
+        selected, version = installed, "9.9.9"
+    environment = {
+        **os.environ,
+        "PATH": search_path,
+        "CONAN_HOME": str(tmp_path / "home"),
+    }
+
+    with pytest.raises(AshibaError) as caught:
+        build.extract_recipe_archive(
+            tmp_path / "unused.tar.gz",
+            "0" * 64,
+            tmp_path / "out",
+            conan_version=version,
+            conan_executable=selected,
+            environ=environment,
+        )
+    action = caught.value.next_action
+    assert caught.value.operation == "check Conan version"
+    assert str(selected) in str(caught.value)
+    assert "conan_executable" in action
+    assert "conan-executable" not in action
+    assert "absolute path" in action
+    assert f"working Conan {version}" in action
+    assert not decoy_ran.exists()
+
+
+@pytest.mark.req("SP-ASHIBA-017")
 def test_wrapper_can_wrap_each_hook_and_use_preparation_without_backend(
     native_project,
     tmp_path,

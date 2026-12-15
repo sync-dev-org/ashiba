@@ -291,6 +291,33 @@ def test_extract_recipe_archive_leaves_unlocked_recipes_for_editing_and_export(
     assert archive.read_bytes() == original
 
 
+@pytest.mark.req("SP-ASHIBA-035")
+@pytest.mark.req("SP-ASHIBA-057")
+def test_extract_recipe_archive_uses_the_explicit_conan(
+    tmp_path, monkeypatch, selected_conan_with_path_decoy
+):
+    """Extraction uses the selected Conan for its version check."""
+    selected, search_path, decoy_ran = selected_conan_with_path_decoy
+    environment = {
+        **os.environ,
+        "PATH": search_path,
+        "CONAN_HOME": str(tmp_path / "home"),
+    }
+    archive = archive_fixture(tmp_path)
+    calls = observe_processes(monkeypatch)
+    destination = preparation.extract_recipe_archive(
+        archive,
+        hashlib.sha256(archive.read_bytes()).hexdigest(),
+        tmp_path / "extracted",
+        conan_version="2.34.0",
+        conan_executable=selected,
+        environ=environment,
+    )
+    assert (destination / "recipes" / "sdk" / "conanfile.py").is_file()
+    assert calls == [[str(selected), "--version"]]
+    assert not decoy_ran.exists()
+
+
 @pytest.mark.req("SP-ASHIBA-008")
 @pytest.mark.req("SP-ASHIBA-035")
 @pytest.mark.parametrize("existing", [False, True], ids=["new", "empty"])
@@ -1145,8 +1172,8 @@ def test_python_added_for_windows_conan_is_absent_from_the_returned_environment(
     monkeypatch.setattr(sys, "executable", str(command))
     launched = []
 
-    def windows_conan(version, output, *, environ=None):
-        conan = checked_conan(version, output, environ=environ)
+    def windows_conan(version, output, *, environ=None, executable=None):
+        conan = checked_conan(version, output, environ=environ, executable=executable)
         if os.name != "nt":
             # On POSIX, supply the same boundary result as checked_conan on Windows.
             path = os.pathsep.join([python, conan.environment["PATH"]])
@@ -2081,6 +2108,42 @@ def test_binary_restore_and_install_share_inputs_and_reuse_archived_packages(
     assert token not in repr(result.environment)
     assert result.toolchain.is_file()
     assert token not in (settings.output / "restore.json").read_text()
+
+
+@pytest.mark.req("SP-ASHIBA-055")
+@pytest.mark.req("SP-ASHIBA-057")
+@pytest.mark.parametrize("stage", ["recipes", "fetch", "install", "all"])
+def test_preparation_uses_only_the_selected_conan_at_each_stage(
+    binary_job, tmp_path, selected_conan_with_path_decoy, stage
+):
+    """One executable carries through probes, export, the importer, and install."""
+    settings, environment, state, _ = binary_job
+    selected, search_path, decoy_ran = selected_conan_with_path_decoy
+    environment["PATH"] = search_path
+    bundle = settings.recipe_directory / "dependency"
+    bundle.mkdir(parents=True)
+    shutil.copyfile(tmp_path / "dependency" / "conanfile.py", bundle / "conanfile.py")
+    settings = replace(
+        settings,
+        stage=stage,
+        conan_executable=selected,
+        recipes=RecipeArchive(tmp_path / "unused.tgz", "0" * 64, ("dependency",)),
+    )
+    result = preparation.prepare(settings, environ=environment)
+    commands = [c for c in state["calls"] if Path(c[0]).stem == "conan"]
+    assert commands[:2] == [
+        [str(selected), "--version"],
+        [str(selected), "config", "home"],
+    ]
+    assert all(c[0] == str(selected) for c in commands)
+    assert any(c[1] == "export" for c in commands) == (stage != "install")
+    assert any(c[1] == "install" for c in commands) == (stage in {"install", "all"})
+    if result.restore_report is not None:
+        (importer,) = [c for c in state["calls"] if c[2:3] == ["restore"]]
+        assert importer[importer.index("--conan") + 1] == str(selected)
+        assert state["restored"].is_file()
+    assert (result.restore_report is not None) == (stage in {"fetch", "all"})
+    assert not decoy_ran.exists()
 
 
 @pytest.mark.req("SP-ASHIBA-051")
