@@ -226,12 +226,8 @@ def test_build_choices_follow_arguments_then_environment_then_file(
     assert report["conan_home"] == str(project / f"{source}-home")
     assert report["package_storage"] == str(project / f"{source}-packages")
     (install,) = conan_calls(processes, ["install"])
-    assert install[install.index("--profile:host") + 1] == str(
-        project / f"{source}-host"
-    )
-    assert install[install.index("--profile:build") + 1] == str(
-        project / f"{source}-build"
-    )
+    assert f"--profile:host={project / f'{source}-host'}" in install
+    assert f"--profile:build={project / f'{source}-build'}" in install
     assert (
         str(project / f"{source}-packages")
         in (project / f"{source}-home" / "global.conf").read_text()
@@ -267,9 +263,25 @@ def test_prepare_installs_with_the_host_profile_when_build_profile_is_omitted(
     assert json.loads(capsys.readouterr().out)["toolchain"]
     (install,) = conan_calls(processes, ["install"])
     for role in ("host", "build"):
-        assert install[install.index(f"--profile:{role}") + 1] == str(
-            project / f"{source}-host"
-        )
+        assert f"--profile:{role}={project / f'{source}-host'}" in install
+
+
+@pytest.mark.req("SP-ASHIBA-053")
+@pytest.mark.req("SP-ASHIBA-014")
+def test_prepare_requires_the_declared_profile_argument(project, processes, capsys):
+    """A missing profile supplied by argument stops before any Conan process."""
+    bundled = project / "profiles/host"
+    bundled.parent.mkdir()
+    bundled.write_bytes((project / "file-host").read_bytes())
+
+    assert (
+        cli.main(["prepare", str(project), "--host-profile", "../profiles/host"]) == 1
+    )
+    error = capsys.readouterr().err
+    assert "host-profile" in error
+    assert str(project.parent / "profiles/host") in error
+    assert "provide the file at the declared path" in error
+    assert not processes
 
 
 @pytest.mark.req("SP-ASHIBA-009")
@@ -819,6 +831,20 @@ def test_invalid_top_level_arguments_show_the_next_action(arguments, processes, 
     assert "unknown-value" not in captured.err
 
 
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-060")
+@pytest.mark.parametrize(
+    "flag", ["--host-profile-overlays", "--build-profile-overlays"]
+)
+def test_prepare_does_not_accept_profile_overlays_as_arguments(flag, processes, capsys):
+    """The command rejects the Python-only profile overlay flags before Conan."""
+    with pytest.raises(SystemExit) as caught:
+        cli.main(["prepare", flag, "common"])
+    assert caught.value.code == 2
+    assert "parse arguments" in capsys.readouterr().err
+    assert not processes
+
+
 @pytest.mark.req("SP-ASHIBA-002")
 def test_installed_command_entry_point_and_module_exit_codes(project):
     """The package script points to main and a process returns its failure code."""
@@ -882,6 +908,4 @@ def test_command_selects_the_platform_row_for_each_purpose(
     )
     (install,) = conan_calls(processes, ["install"])
     for role in ("host", "build"):
-        assert install[install.index(f"--profile:{role}") + 1] == str(
-            project / f"{selected}-{role}"
-        )
+        assert f"--profile:{role}={project / f'{selected}-{role}'}" in install

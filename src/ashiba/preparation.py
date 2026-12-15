@@ -85,6 +85,7 @@ def extract_recipe_archive(
                 "recipe archive destination is not an empty directory",
                 "choose an absent or empty destination directory",
             )
+        Conan.home_from_environment(os.environ if environ is None else environ)
         destination.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(
             prefix=".recipes-", dir=destination.parent
@@ -155,11 +156,13 @@ def _graph_arguments(settings: Settings) -> tuple[str, ...]:
         str(settings.consumer),
         "--lockfile",
         str(settings.lockfile),
-        "--profile:host",
-        settings.host_profile,
-        "--profile:build",
-        settings.build_profile,
     ]
+    for context, main, overlays in (
+        ("host", settings.host_profile, settings.host_profile_overlays),
+        ("build", settings.build_profile, settings.build_profile_overlays),
+    ):
+        for profile in (main, *overlays):
+            arguments.append(f"--profile:{context}={profile}")
     for key, value in settings.options.items():
         arguments += ["--options", f"{key}={value}"]
     conf = {"tools.cmake.cmaketoolchain:user_presets": "", **settings.conf}
@@ -174,14 +177,34 @@ def _graph_arguments(settings: Settings) -> tuple[str, ...]:
 
 
 def _conan_paths(
-    settings: Settings, environment: Mapping[str, str]
+    settings: Settings,
+    environment: Mapping[str, str],
+    *,
+    allow_invalid_home: bool = False,
 ) -> tuple[Path, Path | None]:
-    selected_home = settings.conan_home or environment.get("CONAN_HOME")
-    home = Path(selected_home or settings.output / "home").resolve()
     storage = settings.package_storage
-    if storage is None and not selected_home:
-        storage = settings.output / "packages"
-    return home, storage
+    if settings.conan_home is not None:
+        home = settings.conan_home
+        source = "conan-home or ASHIBA_CONAN_HOME"
+    else:
+        home = Conan.home_from_environment(
+            environment, allow_invalid=allow_invalid_home
+        )
+        if home is not None:
+            return home, storage
+        home = settings.output / "home"
+        source = "output"
+        if storage is None:
+            storage = settings.output / "packages"
+    if allow_invalid_home:
+        return home.resolve(), storage
+    # A NUL would fail in resolve() itself. A symlink can also introduce
+    # characters that only appear in the path we actually pass to Conan.
+    Conan.validate_home(home, source)
+    resolved = home.resolve()
+    if resolved != home:
+        Conan.validate_home(resolved, source)
+    return resolved, storage
 
 
 def _checked_conan_for_home(
@@ -242,7 +265,9 @@ def prepare(
     no toolchain; install/all return the consumer's generated CMake toolchain.
     """
     environment = dict(os.environ if environ is None else environ)
-    home, storage = _conan_paths(settings, environment)
+    home, storage = _conan_paths(
+        settings, environment, allow_invalid_home=toolchain is not None
+    )
     if toolchain is not None:
         return PreparationResult(
             settings.output,

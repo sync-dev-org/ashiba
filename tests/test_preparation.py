@@ -14,7 +14,12 @@ import tarfile
 import threading
 import traceback
 from dataclasses import replace
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from functools import partial
+from http.server import (
+    BaseHTTPRequestHandler,
+    SimpleHTTPRequestHandler,
+    ThreadingHTTPServer,
+)
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 
@@ -472,6 +477,219 @@ def test_extract_recipe_archive_downloads_with_real_conan_and_sanitizes_failures
     assert not list(tmp_path.glob(".recipes-*"))
 
 
+@pytest.fixture
+def served_recipe_archive(tmp_path):
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    archive = archive_fixture(assets)
+    handler = partial(SimpleHTTPRequestHandler, directory=assets)
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/{archive.name}"
+            yield url, hashlib.sha256(archive.read_bytes()).hexdigest()
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+@pytest.mark.req("SP-ASHIBA-035")
+@pytest.mark.req("SP-ASHIBA-057")
+@pytest.mark.req("SP-ASHIBA-059")
+@pytest.mark.skipif(
+    os.name == "nt", reason="Windows does not use /usr/bin/env shebangs"
+)
+@pytest.mark.parametrize(
+    ("operation", "entry"),
+    [
+        ("extract", "cli"),
+        ("prepare", "cli"),
+        pytest.param("extract", "link/..", id="symlink-parent"),
+        pytest.param("extract", "", id="empty-entry"),
+    ],
+)
+def test_recipe_downloads_keep_the_callers_executable_search_path(
+    tmp_path, conan, monkeypatch, served_recipe_archive, operation, entry
+):
+    """An absolute Conan wrapper can find its interpreter through a relative PATH."""
+    monkeypatch.chdir(tmp_path)
+    cli = tmp_path / "cli" if entry else tmp_path
+    cli.mkdir(exist_ok=True)
+    if entry == "link/..":
+        (cli / "child").mkdir()
+        (tmp_path / "link").symlink_to(cli / "child")
+    (cli / "ashiba-python").symlink_to(sys.executable)
+    wrapper = tmp_path / "selected-conan"
+    wrapper.write_text(
+        "#!/usr/bin/env ashiba-python\n"
+        "import os, sys\n"
+        f"os.execv({conan.executable!r}, sys.argv)\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    absolute = f"{tmp_path}/unused/../bin"
+    search_path = os.pathsep.join((entry, absolute))
+    environment = {
+        **conan.environment,
+        "CONAN_HOME": str(tmp_path / "caller-home"),
+        "PATH": search_path,
+    }
+    paths = []
+    real_run = subprocess.run
+
+    def run(command, **kwargs):
+        if command[0] == str(wrapper):
+            paths.append((command[1], kwargs["env"]["PATH"]))
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    url, checksum = served_recipe_archive
+    if operation == "extract":
+        destination = preparation.extract_recipe_archive(
+            url,
+            checksum,
+            tmp_path / "extracted",
+            conan_version="2.34.0",
+            conan_executable=wrapper,
+            environ=environment,
+        )
+        assert (destination / "recipes" / "sdk" / "conanfile.py").is_file()
+    else:
+        reference = export_fixture(tmp_path, conan)
+        settings = settings_fixture(
+            tmp_path, {"requires": [reference]}, archive=url, checksum=checksum
+        )
+        result = preparation.prepare(
+            replace(settings, stage="recipes", conan_executable=wrapper),
+            environ=environment,
+        )
+        assert result.recipe_references == (reference,)
+    (download_path,) = [path for cmd, path in paths if cmd == "source"]
+    first, second = download_path.split(os.pathsep)
+    assert Path(first).is_absolute() and Path(first).samefile(cli)
+    assert second == absolute
+    assert all(path == search_path for cmd, path in paths if cmd != "source")
+    assert environment["PATH"] == search_path
+
+
+@pytest.mark.req("SP-ASHIBA-035")
+@pytest.mark.req("SP-ASHIBA-059")
+@pytest.mark.parametrize(
+    "output_name",
+    [
+        pytest.param("out=cache", id="equals"),
+        pytest.param(
+            "out\ncache",
+            id="line-feed",
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="Windows filenames cannot contain LF"
+            ),
+        ),
+        pytest.param(
+            "out\rcache",
+            id="carriage-return",
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="Windows filenames cannot contain CR"
+            ),
+        ),
+        pytest.param(
+            "out-\udcff",
+            id="non-utf8-byte",
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="Windows does not use POSIX byte filenames"
+            ),
+        ),
+    ],
+)
+def test_recipe_downloads_use_a_temporary_home_in_special_output_paths(
+    tmp_path, conan, monkeypatch, output_name
+):
+    """Both entry points isolate Conan downloads and remove their work dirs."""
+    output = tmp_path / output_name
+    try:
+        output.mkdir()
+    except (OSError, UnicodeError) as error:
+        if (
+            sys.platform == "darwin"
+            and output_name == "out-\udcff"
+            and (
+                isinstance(error, UnicodeError)
+                or error.errno in (errno.EILSEQ, errno.EINVAL)
+            )
+        ):
+            pytest.skip("the test filesystem requires valid UTF-8 filenames")
+        raise
+    reference = export_fixture(tmp_path, conan)
+    archive = archive_fixture(tmp_path)
+    content = archive.read_bytes()
+    caller_home = tmp_path / "caller-home"
+    environment = {**conan.environment, "CONAN_HOME": str(caller_home)}
+    settings = settings_fixture(tmp_path, {"requires": [reference]}, archive=archive)
+    (tmp_path / ".conanrc").write_text("conan_home=./caller-home\n", encoding="utf-8")
+    cwd = tmp_path / "caller"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    requests, download_dirs = [], []
+    real_run = subprocess.run
+
+    class Assets(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            requests.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(content)
+
+    def run(command, **kwargs):
+        result = real_run(command, **kwargs)
+        if command[1:2] == ["source"]:
+            stage = Path(kwargs["cwd"])
+            home = Path(kwargs["env"]["CONAN_HOME"])
+            assert stage == home.parent
+            assert (home / "global.conf").is_file()
+            download_dirs.append(stage)
+        return result
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Assets) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/archive"
+            destination = output / "extracted"
+            assert (
+                preparation.extract_recipe_archive(
+                    url,
+                    settings.recipes.sha256,
+                    destination,
+                    conan_version=settings.conan_version,
+                    environ=environment,
+                )
+                == destination
+            )
+            assert (destination / "recipes" / "sdk" / "conanfile.py").is_file()
+            result = preparation.prepare(
+                replace(
+                    settings,
+                    recipes=replace(settings.recipes, location=url),
+                    output=output,
+                    stage="recipes",
+                ),
+                environ=environment,
+            )
+            assert result.recipe_references == (reference,)
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+    assert requests == ["/archive", "/archive"]
+    assert len(download_dirs) == 2
+    assert all(not stage.exists() for stage in download_dirs)
+    assert not list(output.glob(".recipes-*"))
+
+
 @pytest.mark.req("SP-ASHIBA-010")
 @pytest.mark.req("SP-ASHIBA-035")
 @pytest.mark.parametrize(
@@ -821,6 +1039,229 @@ def conan_home_settings(tmp_path, monkeypatch):
         mode="offline",
         stage="recipes",
     )
+
+
+@pytest.fixture(params=["check", "recipes", "extract"])
+def conan_home_operation(request, conan_home_settings, tmp_path):
+    settings = replace(conan_home_settings, conan_home=None)
+    if request.param == "check":
+        return lambda environment: preparation.check_conan_home(
+            settings, environ=environment
+        )
+    if request.param == "recipes":
+        return lambda environment: (
+            preparation.prepare(settings, environ=environment).conan_home
+        )
+    archive = archive_fixture(tmp_path)
+    checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
+    return lambda environment: preparation.extract_recipe_archive(
+        archive,
+        checksum,
+        tmp_path / "caller output" / "extracted",
+        conan_version=settings.conan_version,
+        environ=environment,
+    )
+
+
+@pytest.mark.req("SP-ASHIBA-058")
+def test_conan_home_tilde_uses_the_child_environments_user_home(
+    conan_home_operation, tmp_path
+):
+    """The home check, recipe preparation and extraction honor the caller's HOME."""
+    user_home = tmp_path / "user profile"
+    user_home.mkdir()
+    expected = user_home / "recipe cache"
+    environment = {
+        **os.environ,
+        "HOME": str(user_home),
+        "USERPROFILE": str(user_home),
+        "CONAN_HOME": "~/recipe cache",
+    }
+
+    conan_home_operation(environment)
+
+    assert (expected / "global.conf").is_file()
+    assert not (tmp_path / "~").exists()
+
+
+@pytest.mark.req("SP-ASHIBA-058")
+@pytest.mark.parametrize(
+    "value",
+    ["relative-home", "", "~/recipe cache"],
+    ids=["relative", "empty", "relative-user-home"],
+)
+def test_invalid_conan_home_stops_before_starting_conan(
+    conan_home_operation, tmp_path, monkeypatch, value
+):
+    """The wrapper entry points reject relative and empty paths before launch."""
+    calls = observe_processes(monkeypatch)
+    before = set(tmp_path.iterdir())
+    environment = {
+        **os.environ,
+        "CONAN_HOME": value,
+        "HOME": "relative-user-home",
+        "USERPROFILE": "relative-user-home",
+    }
+
+    with pytest.raises(AshibaError) as caught:
+        conan_home_operation(environment)
+
+    assert calls == []
+    assert "CONAN_HOME" in str(caught.value)
+    assert "absolute path" in caught.value.next_action
+    assert "~" in caught.value.next_action
+    assert set(tmp_path.iterdir()) == before
+
+
+@pytest.mark.req("SP-ASHIBA-055")
+@pytest.mark.req("SP-ASHIBA-058")
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param("cache\nname", id="line-feed"),
+        pytest.param("cache\ufffdname", id="replacement"),
+        pytest.param(
+            "cache\udcffname",
+            id="non-utf8-byte",
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="Windows does not use POSIX byte filenames"
+            ),
+        ),
+    ],
+)
+def test_unverifiable_environment_home_stops_before_conan_can_create_it(
+    conan_home_operation, tmp_path, monkeypatch, name
+):
+    """Conan cannot report these CONAN_HOME values as a single UTF-8 line."""
+    home = tmp_path / name
+    calls = observe_processes(monkeypatch)
+
+    with pytest.raises(AshibaError) as caught:
+        conan_home_operation({**os.environ, "CONAN_HOME": str(home)})
+
+    assert calls == []
+    assert home not in tmp_path.iterdir()
+    assert "CONAN_HOME" in caught.value.reason
+    assert "CONAN_HOME" in caught.value.next_action
+    assert "UTF-8" in caught.value.next_action
+
+
+@pytest.mark.req("SP-ASHIBA-055")
+@pytest.mark.req("SP-ASHIBA-058")
+@pytest.mark.parametrize(
+    "operation", [preparation.check_conan_home, preparation.prepare]
+)
+@pytest.mark.parametrize(
+    ("source", "name"),
+    [
+        pytest.param("output", "out\rname", id="carriage-return"),
+        pytest.param("conan-home", "cache\0name", id="nul"),
+        pytest.param(
+            "ASHIBA_CONAN_HOME",
+            os.fsdecode("cache\ufffdname".encode("utf-8")),
+            id="ashiba-env",
+        ),
+    ],
+)
+def test_unverifiable_home_stops_before_conan_can_create_it(
+    conan_home_settings, tmp_path, monkeypatch, operation, source, name
+):
+    """The caller can fix the selected setting before the version check runs."""
+    path = tmp_path / name
+    environment = dict(os.environ)
+    environment.pop("CONAN_HOME", None)
+    if source == "output":
+        settings = replace(conan_home_settings, conan_home=None, output=path)
+    elif source == "conan-home":
+        settings = replace(conan_home_settings, conan_home=path)
+    else:
+        environment[source] = str(path)
+        settings = load_settings(tmp_path, environ=environment)
+    calls = observe_processes(monkeypatch)
+
+    with pytest.raises(AshibaError) as caught:
+        operation(settings, environ=environment)
+
+    assert calls == []
+    assert not (path / "home" if source == "output" else path).exists()
+    assert source in caught.value.reason
+    assert source in caught.value.next_action
+    assert "UTF-8" in caught.value.next_action
+
+
+@pytest.mark.req("SP-ASHIBA-055")
+@pytest.mark.req("SP-ASHIBA-058")
+def test_unverifiable_output_home_symlink_identifies_the_output_setting(
+    conan_home_settings, tmp_path, monkeypatch
+):
+    """The resolved output home still comes from output, even through a link."""
+    settings = replace(conan_home_settings, conan_home=None)
+    settings.output.mkdir()
+    target = tmp_path / os.fsdecode("cache\ufffdname".encode("utf-8"))
+    (settings.output / "home").symlink_to(target, target_is_directory=True)
+    monkeypatch.delenv("CONAN_HOME", raising=False)
+    calls = observe_processes(monkeypatch)
+
+    with pytest.raises(AshibaError) as caught:
+        preparation.check_conan_home(settings)
+
+    assert calls == []
+    assert not target.exists()
+    assert "output" in caught.value.next_action
+
+
+@pytest.mark.req("SP-ASHIBA-055")
+@pytest.mark.req("SP-ASHIBA-058")
+@pytest.mark.req("SP-ASHIBA-007")
+@pytest.mark.parametrize("operation", ["prepare", "check_conan_home"])
+@pytest.mark.parametrize("source", ["explicit", "unwritable-user-home"])
+def test_conanrc_mismatch_leaves_the_selected_home_absent(
+    conan_home_settings, tmp_path, monkeypatch, operation, source
+):
+    """An override leaves the selected home absent, and removing it allows setup."""
+    settings = replace(conan_home_settings, conan_home=None)
+    user_home = tmp_path / "unwritable"
+    user_home.mkdir()
+    real_access = os.access
+
+    def access(path, mode, *args, **kwargs):
+        if Path(path) == user_home and mode == os.W_OK:
+            return False
+        return real_access(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "access", access)
+    environment = {**os.environ, "HOME": str(user_home), "USERPROFILE": str(user_home)}
+    environment.pop("CONAN_HOME", None)
+    chosen = tmp_path / "selected home"
+    if source == "explicit":
+        environment["CONAN_HOME"] = str(chosen)
+    else:
+        chosen = settings.output / "home"
+    actual = tmp_path / "effective home"
+    caller = tmp_path / "checkout" / "caller"
+    caller.mkdir(parents=True)
+    (caller.parent / ".conanrc").write_text(
+        f"conan_home={actual.as_posix()}\n", encoding="utf-8"
+    )
+    monkeypatch.chdir(caller)
+    calls = observe_processes(monkeypatch)
+    invoke = getattr(preparation, operation)
+
+    with pytest.raises(AshibaError) as caught:
+        invoke(settings, environ=environment)
+
+    assert caught.value.operation == "check Conan home"
+    assert str(chosen) in caught.value.reason and str(actual) in caught.value.reason
+    assert ".conanrc" in caught.value.next_action
+    assert [call[1:] for call in calls] == [["--version"], ["config", "home"]]
+    assert not chosen.exists()
+    assert list(user_home.iterdir()) == []
+
+    monkeypatch.chdir(tmp_path)
+    result = invoke(settings, environ=environment)
+    verified = result.conan_home if operation == "prepare" else result
+    assert verified.samefile(chosen)
+    assert list(user_home.iterdir()) == []
 
 
 @pytest.mark.req("SP-ASHIBA-055")
@@ -1231,17 +1672,29 @@ def test_recipe_stage_stops_before_graph_restore_and_install(
 
 
 @pytest.mark.req("SP-ASHIBA-013")
+@pytest.mark.req("SP-ASHIBA-058")
+@pytest.mark.parametrize(
+    "value", [None, "", "relative-home"], ids=["valid", "empty", "relative"]
+)
 def test_supplied_toolchain_is_returned_without_starting_conan(
-    native_project, monkeypatch
+    native_project, monkeypatch, value
 ):
     """An embedding caller's toolchain bypasses dependency preparation entirely."""
     settings, env = native_project
     toolchain = settings.config_file.parent / "supplied toolchain.cmake"
     toolchain.write_text("# supplied\n")
     env["PATH"] = ""
+    if value is not None:
+        env["CONAN_HOME"] = value
     calls = observe_processes(monkeypatch)
     result = preparation.prepare(settings, environ=env, toolchain=toolchain)
     assert result.toolchain == toolchain
+    if value is None:
+        assert result.conan_home == Path(env["CONAN_HOME"])
+        assert result.package_storage == (result.conan_home / "p").resolve()
+    else:
+        assert result.conan_home == (settings.output / "home").resolve()
+        assert result.package_storage == (settings.output / "packages").resolve()
     assert not calls
 
 
@@ -2108,6 +2561,115 @@ def test_binary_restore_and_install_share_inputs_and_reuse_archived_packages(
     assert token not in repr(result.environment)
     assert result.toolchain.is_file()
     assert token not in (settings.output / "restore.json").read_text()
+
+
+@pytest.mark.req("SP-ASHIBA-033")
+@pytest.mark.req("SP-ASHIBA-060")
+def test_profile_overlays_reach_restore_tool_check_and_install(binary_job, tmp_path):
+    """Each graph operation accepts an overlay name starting with a hyphen."""
+    settings, env, state, _ = binary_job
+    main = Path(settings.host_profile)
+    main.write_text(
+        main.read_text().replace(
+            "build_type=Release",
+            'build_type={{ "Release" if profile_name == "profile" else "Debug" }}',
+        ),
+        encoding="utf-8",
+    )
+    recipe = settings.consumer.read_text()
+    settings.consumer.write_text(
+        recipe.replace("    tool_requires = 'cmake/1.0', 'ninja/1.0'\n", ""),
+        encoding="utf-8",
+    )
+    tools = Path(env["CONAN_HOME"]) / "profiles/-review-tools"
+    tools.parent.mkdir(exist_ok=True)
+    project = tmp_path / "consumer-profile"
+    tools.write_text(
+        "[tool_requires]\ncmake/1.0\nninja/1.0\n"
+        "[conf]\ntools.cmake.cmaketoolchain:generator=Ninja\n"
+        "[buildenv]\nASHIBA_OVERLAY_ORDER=tools\n",
+        encoding="utf-8",
+    )
+    project.write_text("[buildenv]\nASHIBA_OVERLAY_ORDER=project\n", encoding="utf-8")
+    result = preparation.prepare(
+        replace(settings, host_profile_overlays=(tools.name, str(project))), environ=env
+    )
+
+    (restore,) = state["graphs"]
+    (tool_check,) = [c for c in state["calls"] if c[1:3] == ["graph", "info"]]
+    (install,) = [c for c in state["calls"] if c[1:2] == ["install"]]
+    for args in (restore, tool_check, install):
+        assert [arg for arg in args if arg.startswith("--profile:host=")] == [
+            f"--profile:host={profile}" for profile in (main, tools.name, project)
+        ]
+    nodes = json.loads(result.install_graph.read_text())["graph"]["nodes"].values()
+    assert {n["name"]: n["binary"] for n in nodes if n.get("name")} == {
+        "cmake": "Cache",
+        "ninja": "Cache",
+        "dependency": "Cache",
+    }
+    presets = json.loads(result.toolchain.with_name("CMakePresets.json").read_text())
+    configure_preset = presets["configurePresets"][0]
+    assert configure_preset["generator"] == "Ninja"
+    assert configure_preset["cacheVariables"]["CMAKE_BUILD_TYPE"] == "Release"
+    assert result.environment["ASHIBA_OVERLAY_ORDER"] == "project"
+
+
+@pytest.mark.req("SP-ASHIBA-042")
+@pytest.mark.req("SP-ASHIBA-060")
+@pytest.mark.parametrize(
+    ("host", "build", "inherit_build"),
+    [
+        (True, False, False),
+        (False, True, False),
+        (True, True, False),
+        (True, False, True),
+    ],
+    ids=["host", "build", "both", "inherited-build"],
+)
+def test_install_keeps_profile_overlays_in_their_context(
+    native_project, tmp_path, monkeypatch, host, build, inherit_build
+):
+    """Build can inherit the main host profile and keep an independent overlay list."""
+    settings, env = native_project
+    build_main = tmp_path / "build-main"
+    build_main.write_bytes(Path(settings.host_profile).read_bytes())
+    host_overlay, build_overlay = tmp_path / "host-overlay", tmp_path / "build-overlay"
+    for profile in (host_overlay, build_overlay):
+        profile.write_text("[conf]\ntools.build:jobs=1\n", encoding="utf-8")
+    overrides = {}
+    if host:
+        overrides["host-profile-overlays"] = [host_overlay]
+    if build:
+        overrides["build-profile-overlays"] = [build_overlay]
+    if inherit_build:
+        config = settings.config_file
+        config.write_text(
+            config.read_text().replace('build-profile = "./profile"\n', "")
+        )
+    else:
+        overrides["build-profile"] = str(build_main)
+
+    calls = observe_processes(monkeypatch)
+    preparation.prepare(
+        load_settings(tmp_path, overrides=overrides, environ={}), environ=env
+    )
+
+    (install,) = [c for c in calls if c[1:2] == ["install"]]
+    expected = {
+        "--profile:host": [
+            settings.host_profile,
+            *([str(host_overlay)] if host else []),
+        ],
+        "--profile:build": [
+            settings.host_profile if inherit_build else str(build_main),
+            *([str(build_overlay)] if build else []),
+        ],
+    }
+    for flag, profiles in expected.items():
+        assert [arg for arg in install if arg.startswith(f"{flag}=")] == [
+            f"{flag}={profile}" for profile in profiles
+        ]
 
 
 @pytest.mark.req("SP-ASHIBA-055")

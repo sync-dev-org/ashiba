@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.18.0
+
+- Add `ashiba.build.supplied_toolchain(hook, config_settings=None)` so wrappers
+  can use the same toolchain selection as wheel and editable builds to determine
+  whether the build will skip Conan preparation.
+- Python wrappers can add ordered Conan profile overlays independently for host
+  and build with the `host-profile-overlays` and `build-profile-overlays`
+  overrides. Conan applies the main profile first in each context.
+- Profile paths supplied through command arguments, environment variables,
+  or Python overrides require a file at the specified location.
+- Ashiba expands `~` in `CONAN_HOME` and rejects empty or relative values.
+  Set `CONAN_HOME` to an absolute path or use a path beginning with `~`.
+- Before starting Conan, Ashiba checks that the selected home path fits on
+  one UTF-8 line and contains neither NUL nor the Unicode replacement
+  character (U+FFFD). If Conan reports a different home, Ashiba stops without
+  creating the selected home directory. A supplied CMake toolchain bypasses
+  Conan setup.
+- Recipe archive downloads use their own temporary Conan home even when the
+  caller's `.conanrc` selects a different home.
+
 ## 0.17.0
 
 - Python wrappers can select a Conan executable by absolute path with the

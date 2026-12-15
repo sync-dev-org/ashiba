@@ -17,7 +17,7 @@ requirements and put the wrapper on `backend-path`:
 
 ```toml
 [build-system]
-requires = ["ashiba==0.17.0", "conan==2.34.0"]
+requires = ["ashiba==0.18.0", "conan==2.34.0"]
 build-backend = "backend"
 backend-path = ["_build"]
 
@@ -109,6 +109,18 @@ the consumer's sdist configuration. An explicit CMake toolchain bypasses Conan
 preparation. The caller provides a toolchain compatible with Ninja and the
 corresponding CMake and Ninja environment.
 
+Wrappers can call `ashiba.build.supplied_toolchain(hook, config_settings=None)`
+before running product-specific preparation. Pass `"build_wheel"` or
+`"build_editable"` and the same `config_settings` you pass to that hook. The
+function reads `pyproject.toml` in the current directory and uses the same
+settings and environment rules as the build hook. It returns the caller's
+toolchain as a `Path` when the hook will skip Conan preparation, or `None`
+when the hook will prepare dependencies. The query skips dependency preparation
+and Conan invocation. An unsupported hook name raises `AshibaError` and lists
+the accepted names. The build hook decides after a `settings` callable passed
+to `Backend` has run, so if that callable adds a toolchain to
+`config_settings`, query with the same added entry to get the same answer.
+
 ### Add product-specific preparation inputs and backend settings
 
 `ashiba.build.Backend` accepts a `Settings` instance or a callable receiving the
@@ -146,6 +158,30 @@ build_wheel = backend.build_wheel
 build_editable = backend.build_editable
 build_sdist = backend.build_sdist
 ```
+
+Use `load_settings(..., overrides=...)` to add Conan profiles after each
+context's main profile. Pass `host-profile-overlays` and `build-profile-overlays`
+as sequences of profile names or file paths, using strings or `Path` objects.
+Relative file paths resolve from the configuration file's directory, including
+paths that begin with `../` when building from an extracted sdist.
+
+```python
+settings = load_settings(
+    ".",
+    overrides={
+        "host-profile-overlays": ["shared-tools", Path("profiles/product-host")],
+        "build-profile-overlays": ["./profiles/build-tools"],
+    },
+)
+```
+
+Conan applies each context's main profile first and then its overlays in the
+order given. The host and build overlay lists are independent and default to
+empty. If the main build profile is omitted, the build context uses the main
+host profile and its own overlay list. Supply these keys only through Python
+`overrides`. Settings loading rejects a single string, other values outside
+the required sequence format, empty entries, and missing profile files before
+Conan starts.
 
 If your wrapper selects the Conan CLI, pass its absolute path as a `str` or
 `Path` in `load_settings(".", overrides={"conan-executable": conan_path})`.
@@ -509,6 +545,12 @@ recipes = "inputs/recipes.toml"
 `[recipes]` header. A JSON file contains the equivalent object. Its local
 `location` path is relative to that declaration file's directory.
 
+For recipe archive downloads, ashiba runs `conan source` in a temporary
+directory with its own `.conanrc`, so relative paths in environment variables
+other than `PATH` resolve from that directory. Before starting `conan source`,
+ashiba converts relative `PATH` entries to absolute paths using the caller's
+working directory.
+
 ashiba reads and validates the recipe declaration when preparation uses it.
 The `recipes` stage uses the declaration in every mode. Online `fetch` and
 `all` use it to prepare recipes. sdist creation uses it to decide whether to
@@ -680,7 +722,7 @@ for their public sources. Check `restore.json` from `fetch` and
 Install the tools for a standalone C++ project, then prepare its `ashiba.toml`:
 
 ```sh
-uv tool install ashiba==0.17.0
+uv tool install ashiba==0.18.0
 uv tool install conan==2.34.0
 ashiba prepare . --purpose cpp --stage all
 ```
@@ -711,10 +753,11 @@ Priority is **command arguments > environment variables > selected purpose's
 platform settings > selected purpose settings > base platform settings > base
 file settings**. `load_settings(project, *, purpose="wheel",
 overrides=None, environ=None)` accepts the nine hyphenated TOML names in the
-table plus `lockfile`, `recipes`, and `conan-executable`. Python overrides take
-precedence over environment variables. `lockfile` and `recipes` can be configured
-in the project file or overridden in Python. `conan-executable` is available
-exclusively through Python.
+table plus `lockfile`, `recipes`, `conan-executable`, `host-profile-overlays`,
+and `build-profile-overlays`. Python overrides take precedence over environment
+variables. `lockfile` and `recipes` can be configured in the project file or
+overridden in Python. `conan-executable` and the profile overlay keys are
+available exclusively through Python.
 Pass `purpose` directly to `load_settings`.
 
 Pass a file path for `lockfile` and a JSON or TOML file path or declaration

@@ -273,6 +273,48 @@ def test_wheel_stops_for_a_different_conan_home_before_installing(
     assert not (tmp_path / "dist").exists()
 
 
+@pytest.mark.req("SP-ASHIBA-058")
+@pytest.mark.parametrize("value", ["relative-home", ""], ids=["relative", "empty"])
+def test_wheel_rejects_invalid_conan_home_before_starting_conan(
+    conan_home_settings, project, tmp_path, monkeypatch, value
+):
+    """A wheel build reports the correction before launching the Conan CLI."""
+    monkeypatch.setenv("CONAN_HOME", value)
+    calls = observe_processes(monkeypatch)
+    settings = replace(conan_home_settings, mode="offline")
+    before = set(project.iterdir())
+
+    with pytest.raises(AshibaError) as caught:
+        build.Backend(settings=settings).build_wheel(tmp_path / "dist")
+
+    assert calls == []
+    assert "CONAN_HOME" in str(caught.value)
+    assert "absolute path" in caught.value.next_action
+    assert "~" in caught.value.next_action
+    assert set(project.iterdir()) == before
+    assert not (tmp_path / "dist").exists()
+
+
+@pytest.mark.req("SP-ASHIBA-055")
+@pytest.mark.req("SP-ASHIBA-058")
+def test_wheel_rejects_an_unverifiable_configured_home_before_launch(
+    conan_home_settings, tmp_path, monkeypatch
+):
+    """A wheel build reports the selected setting even with a usable CONAN_HOME."""
+    chosen = tmp_path / "cache\nname"
+    monkeypatch.setenv("CONAN_HOME", str(tmp_path / "other"))
+    settings = replace(conan_home_settings, conan_home=chosen, mode="offline")
+    calls = observe_processes(monkeypatch)
+
+    with pytest.raises(AshibaError) as caught:
+        build.Backend(settings=settings).build_wheel(tmp_path / "dist")
+
+    assert calls == []
+    assert not chosen.exists()
+    assert "conan-home" in caught.value.next_action
+    assert not (tmp_path / "dist").exists()
+
+
 @pytest.fixture(scope="session")
 def native_compiler_paths():
     """Windows native tests require the INCLUDE and LIB inherited from vcvars64."""
@@ -886,6 +928,52 @@ def test_build_hook_reports_profile_order_that_overrides_the_consumer_generator(
 
 
 @pytest.mark.req("SP-ASHIBA-050")
+@pytest.mark.req("SP-ASHIBA-060")
+def test_build_hook_reports_host_profile_overlays_in_generator_error(
+    native_project, msvc_profile, tmp_path, monkeypatch
+):
+    """The generator error leads to a fix for a later profile's broader conf."""
+    generator_conf = "tools.cmake.cmaketoolchain:generator"
+    with msvc_profile.open("a", encoding="utf-8") as destination:
+        destination.write(f"[conf]\n&:{generator_conf}=Ninja\n")
+    first, last = native_project / "common-overlay", native_project / "product-overlay"
+    first.touch()
+    last.write_text(
+        f"[conf]\n*:{generator_conf}=Visual Studio 17 2022\n", encoding="utf-8"
+    )
+    settings = build.load_settings(
+        native_project,
+        overrides={
+            "host-profile": str(msvc_profile),
+            "host-profile-overlays": [first, last],
+        },
+    )
+
+    calls = observe_processes(monkeypatch)
+    backend = build.Backend(settings=settings)
+    dist = tmp_path / "dist"
+    with pytest.raises(AshibaError) as caught:
+        backend.build_wheel(str(dist), {"wheel.cmake": "false"})
+
+    assert "Visual Studio 17 2022" in caught.value.reason
+    action = caught.value.next_action
+    assert all(str(profile) in action for profile in (msvc_profile, first, last))
+    assert (
+        action.index(str(msvc_profile))
+        < action.index(str(first))
+        < action.index(str(last))
+    )
+    assert not any(Path(command[0]).stem in ("cmake", "ninja") for command in calls)
+    assert not dist.exists()
+
+    last.write_text("[conf]\n", encoding="utf-8")
+    wheel = backend.build_wheel(str(dist), {"wheel.cmake": "false"})
+    assert (dist / wheel).is_file()
+    assert "remove" in action and f"*:{generator_conf}" in action
+    assert "[conf]" in action and f"&:{generator_conf}=Ninja" in action
+
+
+@pytest.mark.req("SP-ASHIBA-050")
 @pytest.mark.req("SP-ASHIBA-033")
 def test_build_hook_passes_the_same_consumer_generator_to_restore_and_install(
     native_project, tmp_path, monkeypatch
@@ -1052,9 +1140,7 @@ def test_build_hook_installs_with_the_host_profile_when_build_profile_is_omitted
     ]
     (install,) = installs
     for role in ("host", "build"):
-        assert install[install.index(f"--profile:{role}") + 1] == str(
-            native_project / "env-host"
-        )
+        assert f"--profile:{role}={native_project / 'env-host'}" in install
 
 
 @pytest.mark.req("SP-ASHIBA-036")
@@ -1130,6 +1216,10 @@ def test_failed_backend_restores_environment(native_project, tmp_path, monkeypat
 
 @pytest.mark.req("SP-ASHIBA-013")
 @pytest.mark.req("SP-ASHIBA-015")
+@pytest.mark.req("SP-ASHIBA-058")
+@pytest.mark.parametrize(
+    "conan_home", [None, "", "relative-home"], ids=["valid", "empty", "relative"]
+)
 @pytest.mark.parametrize(
     "key", ["cmake.define.CMAKE_TOOLCHAIN_FILE", "cmake.toolchain-file"]
 )
@@ -1138,6 +1228,7 @@ def test_supplied_toolchain_skips_install_and_remains_after_hook(
     tmp_path,
     monkeypatch,
     key,
+    conan_home,
 ):
     """The wrapper can reuse an existing toolchain without additional Conan work."""
     prepared = build.prepare(
@@ -1155,6 +1246,8 @@ def test_supplied_toolchain_skips_install_and_remains_after_hook(
             active.delenv(name)
         for name, value in prepared.environment.items():
             active.setenv(name, value)
+        if conan_home is not None:
+            active.setenv("CONAN_HOME", conan_home)
         result = build.build_wheel(
             str(tmp_path / "dist"),
             {
@@ -1166,10 +1259,127 @@ def test_supplied_toolchain_skips_install_and_remains_after_hook(
     assert (tmp_path / "dist" / result).is_file()
     assert prepared.toolchain.is_file()
     cache = (directory / "CMakeCache.txt").read_text(encoding="utf-8")
+    toolchain = Path(re.search(r"^CMAKE_TOOLCHAIN_FILE:[^=]+=(.+)$", cache, re.M)[1])
+    assert toolchain.samefile(prepared.toolchain)
     ninja = Path(re.search(r"^CMAKE_MAKE_PROGRAM:[^=]+=(.+)$", cache, re.M)[1])
     assert ninja.samefile(external_ninja)
     assert not any(isinstance(c, list) and Path(c[0]).stem == "conan" for c in calls)
     assert_environment_restored(previous)
+
+
+@pytest.mark.req("SP-ASHIBA-052")
+@pytest.mark.req("SP-ASHIBA-061")
+@pytest.mark.parametrize("hook", ["build_wheel", "build_editable"])
+@pytest.mark.parametrize(
+    "source", ["environment", "setting", "definition", "config-args", "env-args"]
+)
+def test_build_reuses_the_toolchain_reported_to_wrappers(
+    project, tmp_path, monkeypatch, hook, source
+):
+    """Wrappers and builds take the same toolchain from competing inputs."""
+    paths = {
+        name: project / f"{name} toolchain.cmake"
+        for name in (
+            "environment",
+            "wheel",
+            "editable",
+            "definition",
+            "config-args",
+            "env-args",
+        )
+    }
+    for name, path in paths.items():
+        path.write_text(f'set(ASHIBA_TOOLCHAIN_SOURCE "{name}" CACHE STRING "")\n')
+    (project / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.20)\nproject(tiny LANGUAGES NONE)\n"
+    )
+
+    state = hook.removeprefix("build_")
+    monkeypatch.setenv("CMAKE_TOOLCHAIN_FILE", paths["environment"].as_posix())
+    monkeypatch.delenv("CMAKE_ARGS", raising=False)
+    if source != "environment":
+        with (project / "pyproject.toml").open("a") as pyproject:
+            for kind in ("wheel", "editable"):
+                pyproject.write(
+                    "\n[[tool.scikit-build.overrides]]\n"
+                    f'if.state = "^{kind}$"\n'
+                    f"cmake.toolchain-file = {json.dumps(paths[kind].as_posix())}\n"
+                )
+    directory = tmp_path / "native"
+    config = {"build-dir": str(directory)}
+    if source in ("definition", "config-args", "env-args"):
+        config["skbuild.cmake.define.CMAKE_TOOLCHAIN_FILE"] = paths[
+            "definition"
+        ].as_posix()
+    if source in ("config-args", "env-args"):
+        config["cmake.args"] = [
+            f"-DCMAKE_TOOLCHAIN_FILE={paths['definition'].as_posix()}",
+            "-D",
+            f"CMAKE_TOOLCHAIN_FILE:FILEPATH={paths['config-args'].as_posix()}",
+        ]
+    if source == "env-args":
+        monkeypatch.setenv(
+            "CMAKE_ARGS",
+            shlex.join(
+                [
+                    f"-DCMAKE_TOOLCHAIN_FILE={paths['environment'].as_posix()}",
+                    f"-DCMAKE_TOOLCHAIN_FILE={paths['env-args'].as_posix()}",
+                ]
+            ),
+        )
+
+    calls = observe_processes(monkeypatch)
+    expected = state if source == "setting" else source
+    with monkeypatch.context() as query:
+        query.setenv("PATH", str(tmp_path / "empty-path"))
+        assert shutil.which("conan") is None
+        assert build.supplied_toolchain(hook, config) == paths[expected]
+    assert calls == []
+
+    for name in ("conanfile.py", "conan.lock", "profile"):
+        (project / name).touch()
+    name = getattr(build, hook)(str(tmp_path / "dist"), config)
+    assert (tmp_path / "dist" / name).is_file()
+    cache = (directory / "CMakeCache.txt").read_text(encoding="utf-8")
+    assert f"ASHIBA_TOOLCHAIN_SOURCE:STRING={expected}\n" in cache
+    assert not any(isinstance(c, list) and Path(c[0]).stem == "conan" for c in calls)
+
+
+@pytest.mark.req("SP-ASHIBA-052")
+@pytest.mark.req("SP-ASHIBA-061")
+@pytest.mark.parametrize("hook", ["build_wheel", "build_editable"])
+def test_build_prepares_dependencies_when_wrapper_has_no_supplied_toolchain(
+    native_project, tmp_path, monkeypatch, hook
+):
+    """The absence of a caller toolchain leaves Conan preparation to the build."""
+    monkeypatch.delenv("CMAKE_TOOLCHAIN_FILE", raising=False)
+    monkeypatch.delenv("CMAKE_ARGS", raising=False)
+    calls = observe_processes(monkeypatch)
+    assert build.supplied_toolchain(hook) is None
+    assert calls == []
+
+    name = getattr(build, hook)(str(tmp_path / "dist"))
+    assert (tmp_path / "dist" / name).is_file()
+    assert sum(command[1:2] == ["install"] for command in calls) == 1
+
+
+@pytest.mark.req("SP-ASHIBA-061")
+@pytest.mark.parametrize(
+    "hook",
+    [
+        "build_sdist",
+        "prepare_metadata_for_build_wheel",
+        "get_requires_for_build_editable",
+    ],
+)
+def test_toolchain_query_identifies_an_unsupported_hook(hook, tmp_path, monkeypatch):
+    """The error identifies the invalid hook and tells the wrapper what to pass."""
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(AshibaError) as caught:
+        build.supplied_toolchain(hook)
+    assert hook in str(caught.value)
+    assert "build_wheel" in caught.value.next_action
+    assert "build_editable" in caught.value.next_action
 
 
 @pytest.mark.req("SP-ASHIBA-017")
@@ -2563,9 +2773,5 @@ def test_hook_and_wheel_command_use_the_same_platform_profiles(
     ]
     assert len(installs) == 2
     for install in installs:
-        assert install[install.index("--profile:host") + 1] == str(
-            native_project / "wheel-host"
-        )
-        assert install[install.index("--profile:build") + 1] == str(
-            native_project / "wheel-build"
-        )
+        assert f"--profile:host={native_project / 'wheel-host'}" in install
+        assert f"--profile:build={native_project / 'wheel-build'}" in install

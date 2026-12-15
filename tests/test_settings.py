@@ -157,6 +157,90 @@ def test_relative_conan_executable_override_explains_how_to_fix_it(tmp_path):
     assert "absolute" in caught.value.next_action
 
 
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-060")
+def test_wrappers_can_set_ordered_profile_overlays(tmp_path, monkeypatch):
+    """Profile names and paths keep their input order and resolve from the config."""
+    project = tmp_path / "consumer"
+    config = write_project(project)
+    (project / "shared").touch()
+    monkeypatch.chdir(tmp_path)
+
+    settings = load_settings(
+        config,
+        overrides={
+            "host-profile-overlays": ["common", Path("shared"), "./profiles/host"],
+            "build-profile-overlays": (project / "profiles/build", "tooling"),
+        },
+        environ={},
+    )
+
+    assert settings.host_profile_overlays == (
+        "common",
+        str(project / "shared"),
+        str(project / "profiles/host"),
+    )
+    assert settings.build_profile_overlays == (
+        str(project / "profiles/build"),
+        "tooling",
+    )
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-060")
+@pytest.mark.parametrize("key", ["host-profile-overlays", "build-profile-overlays"])
+@pytest.mark.parametrize(
+    ("value", "correction"),
+    [
+        ("common", "sequence"),
+        ({"common": "profile"}, "sequence"),
+        ([""], "nonempty"),
+        ([1], "nonempty"),
+        (["./missing-profile"], "provide the file"),
+    ],
+)
+def test_invalid_profile_overrides_explain_the_correction_before_conan(
+    tmp_path, monkeypatch, key, value, correction
+):
+    """Invalid inputs stop before Conan and report the key and a correction."""
+    config = write_project(tmp_path)
+
+    def run(*args, **kwargs):
+        pytest.fail("invalid settings must stop before starting a process")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(SettingsError) as caught:
+        load_settings(config, overrides={key: value}, environ={})
+    assert key in caught.value.reason
+    assert correction in caught.value.next_action
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-060")
+@pytest.mark.parametrize("key", ["host-profile-overlays", "build-profile-overlays"])
+@pytest.mark.parametrize("python", [True, False], ids=["pyproject", "standalone"])
+def test_configuration_files_do_not_accept_profile_overlays(tmp_path, python, key):
+    """The Python-only keys are rejected as unknown settings in both file formats."""
+    config = write_project(tmp_path, python=python, extra=f'{key} = ["common"]\n')
+    with pytest.raises(SettingsError, match=f"unknown setting {key}"):
+        load_settings(config, environ={})
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-060")
+def test_environment_does_not_supply_profile_overlays(tmp_path):
+    """Environment variables do not populate either profile overlay sequence."""
+    config = write_project(tmp_path)
+    settings = load_settings(
+        config,
+        environ={
+            "ASHIBA_HOST_PROFILE_OVERLAYS": "./missing-host",
+            "ASHIBA_BUILD_PROFILE_OVERLAYS": "./missing-build",
+        },
+    )
+    assert settings.host_profile_overlays == settings.build_profile_overlays == ()
+
+
 @pytest.mark.req("SP-ASHIBA-017")
 @pytest.mark.req("SP-ASHIBA-054")
 def test_wrapper_can_replace_or_clear_the_unread_recipe_declaration(tmp_path):
@@ -938,6 +1022,53 @@ def test_extracted_sdist_preserves_profile_overrides_and_names(
     assert settings.host_profile == host
     assert settings.build_profile == (host if build_profile == "inherited" else "named")
     assert settings.consumer == project / "cpp"
+
+
+@pytest.mark.req("SP-ASHIBA-053")
+@pytest.mark.req("SP-ASHIBA-060")
+@pytest.mark.parametrize("sdist", [False, True], ids=["checkout", "sdist"])
+@pytest.mark.parametrize("context", ["host", "build"])
+@pytest.mark.parametrize(
+    "source", ["override", "environment", "overlay-str", "overlay-path"]
+)
+def test_runtime_profile_paths_require_the_declared_file(
+    tmp_path, sdist, context, source
+):
+    """Runtime profile paths require their own file, even when a bundled copy exists."""
+    project = tmp_path / "python"
+    config = write_adjacent_project(project)
+    write_adjacent_inputs(project / "cpp")
+    if sdist:
+        (project / "PKG-INFO").touch()
+    key = f"{context}-profile"
+    profile = f"../cpp/profiles/{context}"
+    declared = load_settings(config, environ={})
+    assert getattr(declared, key.replace("-", "_")) == str(
+        project / "cpp/profiles" / context
+    )
+
+    overrides, environ = {}, {}
+    if source == "override":
+        overrides[key] = profile
+    elif source == "environment":
+        variable = "ASHIBA_" + key.upper().replace("-", "_")
+        environ[variable] = profile
+    else:
+        key += "-overlays"
+        overrides[key] = [Path(profile) if source == "overlay-path" else profile]
+
+    outside = tmp_path / "cpp/profiles" / context
+    with pytest.raises(SettingsError) as caught:
+        load_settings(config, environ=environ, overrides=overrides)
+    assert key in caught.value.reason
+    assert str(outside) in caught.value.reason
+    assert "provide the file at the declared path" in caught.value.next_action
+
+    outside.parent.mkdir(parents=True)
+    outside.touch()
+    settings = load_settings(config, environ=environ, overrides=overrides)
+    expected = (str(outside),) if source.startswith("overlay") else str(outside)
+    assert getattr(settings, key.replace("-", "_")) == expected
 
 
 @pytest.mark.req("SP-ASHIBA-053")

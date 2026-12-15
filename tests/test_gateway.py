@@ -98,6 +98,29 @@ def test_checked_conan_accepts_the_consumers_exact_cli_version(tmp_path, environ
     assert environment == before
 
 
+@pytest.mark.req("SP-ASHIBA-057")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX resolves symlinks before '..'")
+def test_conan_selected_from_a_relative_search_path_remains_usable_after_chdir(
+    tmp_path, environment, monkeypatch
+):
+    """A later Conan operation uses the CLI found in the caller's relative PATH."""
+    installed = shutil.which("conan", path=environment["PATH"])
+    assert installed is not None
+    tools = tmp_path / "tools"
+    nested = tools / "nested"
+    nested.mkdir(parents=True)
+    (tools / "conan").symlink_to(installed)
+    (tmp_path / "linked").symlink_to(nested, target_is_directory=True)
+    environment["PATH"] = os.pathsep.join(("linked/..", environment["PATH"]))
+    monkeypatch.chdir(tmp_path)
+
+    conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
+    monkeypatch.chdir(nested)
+
+    actual = conan.effective_home()
+    assert actual is not None and actual.samefile(environment["CONAN_HOME"])
+
+
 @pytest.fixture
 def running_python(tmp_path, environment, monkeypatch, python_command):
     """Run ashiba from a directory outside a caller PATH that has no python."""
@@ -501,11 +524,12 @@ def test_unusable_storage_in_the_default_home_names_that_homes_configuration(
 
 
 @pytest.mark.req("SP-ASHIBA-007")
+@pytest.mark.req("SP-ASHIBA-058")
 @pytest.mark.parametrize("explicit_home", [False, True])
 def test_unwritable_home_is_handled_before_the_first_conan_process(
     tmp_path, environment, monkeypatch, explicit_home
 ):
-    """An output-local Conan home exists before launch unless one was supplied."""
+    """The caller's unwritable HOME is bypassed with an explicit or output home."""
     home = tmp_path / "unwritable"
     home.mkdir()
     environment["HOME"] = str(home)
@@ -526,7 +550,8 @@ def test_unwritable_home_is_handled_before_the_first_conan_process(
     monkeypatch.setattr(gateway.subprocess, "run", run)
     conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
     expected = tmp_path / ("home" if explicit_home else "out/home")
-    assert observed == [(expected, True)]
+    assert observed == [(expected, False)]
+    assert expected.is_dir()
     assert conan.environment["CONAN_HOME"] == str(expected)
     assert not (home / ".conan2").exists()
 
@@ -1150,14 +1175,49 @@ def test_only_github_release_asset_api_urls_receive_the_github_token(
 @pytest.mark.req("SP-ASHIBA-010")
 @pytest.mark.req("SP-ASHIBA-029")
 @pytest.mark.req("SP-ASHIBA-040")
-@pytest.mark.parametrize("private", [False, True], ids=["anonymous", "private"])
-@pytest.mark.parametrize("fails", [False, True], ids=["success", "download-failure"])
+@pytest.mark.parametrize(
+    ("private", "fails", "output_name"),
+    [
+        pytest.param(False, False, "out", id="anonymous-success"),
+        pytest.param(False, True, "out", id="anonymous-download-failure"),
+        pytest.param(True, False, "out", id="private-success"),
+        pytest.param(True, True, "out", id="private-download-failure"),
+        pytest.param(
+            True,
+            False,
+            "output with conanrc",
+            id="private-with-conanrc",
+            marks=pytest.mark.req("SP-ASHIBA-059"),
+        ),
+        pytest.param(
+            True,
+            False,
+            "output=with conanrc",
+            id="private-with-conanrc-and-equals-in-path",
+            marks=pytest.mark.req("SP-ASHIBA-059"),
+        ),
+        pytest.param(
+            True,
+            False,
+            "output\nwith conanrc",
+            id="private-with-conanrc-and-newline-in-path",
+            marks=[
+                pytest.mark.req("SP-ASHIBA-059"),
+                pytest.mark.skipif(
+                    os.name == "nt", reason="Windows paths cannot contain newlines"
+                ),
+            ],
+        ),
+    ],
+)
 def test_downloads_erase_credentials_and_do_not_expose_tokens(
-    tmp_path, environment, monkeypatch, capsys, private, fails
+    tmp_path, environment, monkeypatch, capsys, private, fails, output_name
 ):
     """Real Conan downloads leave no token in output, environments or files."""
     token = "fixture-only-download-token"
     content = b"recipe archive fixture"
+    output_dir = tmp_path / output_name
+    ancestor_home = tmp_path / "other home"
     observed_credentials, requests, process_checks = [], [], []
     environment["GH_TOKEN"] = token
     environment["GITHUB_TOKEN"] = token
@@ -1173,13 +1233,14 @@ def test_downloads_erase_credentials_and_do_not_expose_tokens(
 
         def do_GET(self):
             requests.append(self.path)
-            assert self.headers.get("Authorization") == (
-                "Bearer " + token if private else None
-            )
+            expected_header = "Bearer " + token if private else None
+            if self.headers.get("Authorization") != expected_header:
+                self.send_error(401)
+                return
             credentials = list(tmp_path.rglob("source_credentials.json"))
             if private:
                 (credential,) = credentials
-                assert credential.parent.parent.parent == tmp_path / "out"
+                assert credential.parent.parent.parent == output_dir
                 assert credential.parent.parent.name.startswith(".recipe-download-")
                 observed_credentials.append(
                     (credential, stat.S_IMODE(credential.stat().st_mode))
@@ -1216,9 +1277,9 @@ def test_downloads_erase_credentials_and_do_not_expose_tokens(
         return real_run(command, **kwargs)
 
     monkeypatch.setattr(gateway.subprocess, "run", run)
-    destination = tmp_path / "out" / "archive.tar.gz"
+    destination = output_dir / "archive.tar.gz"
     try:
-        conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
+        conan = gateway.checked_conan(VERSION, output_dir, environ=environment)
         if fails:
             with pytest.raises(AshibaError) as caught:
                 conan.fetch_archive(location, destination, environ=environment)
@@ -1228,7 +1289,16 @@ def test_downloads_erase_credentials_and_do_not_expose_tokens(
             assert token not in diagnostic
             assert not destination.exists()
         else:
-            result = conan.fetch_archive(location, destination, environ=environment)
+            with monkeypatch.context() as caller:
+                if output_name != "out":
+                    cwd = tmp_path / "checkout" / "caller"
+                    cwd.mkdir(parents=True)
+                    ancestor_home.mkdir()
+                    (tmp_path / ".conanrc").write_text(
+                        f"conan_home={ancestor_home.as_posix()}\n", encoding="utf-8"
+                    )
+                    caller.chdir(cwd)
+                result = conan.fetch_archive(location, destination, environ=environment)
             assert result == destination
             assert result.read_bytes() == content
         # A later Conan operation has neither the credential nor the token.
@@ -1250,7 +1320,9 @@ def test_downloads_erase_credentials_and_do_not_expose_tokens(
     output = capsys.readouterr()
     assert token not in output.out + output.err
     assert not list(tmp_path.rglob("source_credentials.json"))
-    assert not (tmp_path / "out" / "logs").exists()
+    assert not (output_dir / "logs").exists()
+    if output_name != "out":
+        assert list(ancestor_home.iterdir()) == []
     assert all(
         token.encode() not in path.read_bytes()
         for path in tmp_path.rglob("*")

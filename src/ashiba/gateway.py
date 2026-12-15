@@ -2,6 +2,7 @@
 
 import fnmatch
 import json
+import ntpath
 import os
 import re
 import shlex
@@ -16,6 +17,9 @@ from pathlib import Path
 from types import MappingProxyType
 
 from ashiba.errors import AshibaError
+
+if os.name != "nt":
+    import pwd
 
 __all__ = ["Conan", "checked_conan", "build_environment"]
 
@@ -55,6 +59,9 @@ _CONAN_AUTH_FILES = (
     "extensions/plugins/auth_source.py",
     "extensions/plugins/auth_remote.py",
 )
+# "config home" must report one UTF-8 line. Surrogates cannot be encoded,
+# and a replacement character can indicate a decoding error in _run.
+_INVALID_HOME_CHARACTER = re.compile(r"[\r\n\0\ufffd\ud800-\udfff]")
 
 
 def _run(
@@ -86,10 +93,40 @@ def _query_conan_home(
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
     location = result.stdout.removesuffix("\n")
-    if result.returncode or any(char in location for char in "\r\n\0\ufffd"):
+    if result.returncode or _INVALID_HOME_CHARACTER.search(location):
         return None
     home = Path(location)
     return home if home.is_absolute() else None
+
+
+def _expand_conan_home(value: str, environment: Mapping[str, str]) -> str:
+    if _WINDOWS:
+        # Python's Windows expanduser uses USERPROFILE or HOMEDRIVE/HOMEPATH.
+        profile = environment.get("USERPROFILE")
+        if profile is None:
+            if "HOMEPATH" not in environment:
+                return value
+            profile = ntpath.join(
+                environment.get("HOMEDRIVE", ""), environment["HOMEPATH"]
+            )
+        user, *suffix = re.split(r"(?=[\\/])", value[1:], maxsplit=1)
+        current_user = environment.get("USERNAME")
+        if user and user != current_user:
+            if current_user != ntpath.basename(profile):
+                return value
+            profile = ntpath.join(ntpath.dirname(profile), user)
+        return profile + "".join(suffix)
+
+    user, separator, suffix = value.partition("/")
+    if user != "~":
+        return os.path.expanduser(value)
+    home = environment.get("HOME")
+    if home is None:
+        try:
+            home = pwd.getpwuid(os.getuid()).pw_dir
+        except KeyError:
+            return value
+    return (home.rstrip("/") + separator + suffix) or "/"
 
 
 def _conan_home_entry_exists(path: Path) -> bool:
@@ -271,6 +308,15 @@ def build_environment(
     return _dependency_environment(value)
 
 
+def _absolute_path_entry(entry: str) -> str:
+    path = Path(entry)
+    if path.is_absolute():
+        return entry
+    # Windows resolves drive-relative entries against that drive's cwd.
+    # On POSIX, collapsing ".." after a symlink can change the search directory.
+    return os.path.abspath(entry) if _WINDOWS else str(path.absolute())
+
+
 def _requires_token(location: str) -> bool:
     return _GITHUB_ASSET.fullmatch(location) is not None
 
@@ -303,6 +349,39 @@ class Conan:
     executable: str
     environment: Mapping[str, str]
     _output: Path
+
+    @staticmethod
+    def validate_home(home: Path, source: str) -> None:
+        """Reject an unverifiable home before even --version can create it."""
+        if _INVALID_HOME_CHARACTER.search(str(home)):
+            raise AshibaError(
+                "select Conan home",
+                f"cannot verify the Conan home from {source} ({str(home)!a})",
+                f"set {source} to a single-line UTF-8 path without NUL or U+FFFD",
+            )
+
+    @staticmethod
+    def home_from_environment(
+        environment: Mapping[str, str], *, allow_invalid: bool = False
+    ) -> Path | None:
+        """Read CONAN_HOME as Conan would see it in the child environment."""
+        value = environment.get("CONAN_HOME")
+        if value is None:
+            return None
+        if value.startswith("~"):
+            value = _expand_conan_home(value, environment)
+        home = Path(value)
+        if home.is_absolute():
+            if not allow_invalid:
+                Conan.validate_home(home, "CONAN_HOME")
+            return home
+        if allow_invalid:
+            return None
+        raise AshibaError(
+            "select Conan home",
+            "CONAN_HOME is empty or does not expand to an absolute path",
+            "set CONAN_HOME to an absolute path or a path beginning with ~",
+        )
 
     def effective_home(self) -> Path | None:
         """Ask this CLI which Conan home it uses in the current directory."""
@@ -822,10 +901,14 @@ class Conan:
             with tempfile.TemporaryDirectory(
                 prefix=".recipe-download-", dir=destination.parent
             ) as temporary:
-                stage = Path(temporary)
+                stage = Path(temporary).absolute()
                 home, source = stage / "home", stage / "source"
                 home.mkdir(mode=0o700)
                 source.mkdir()
+                # Conan resolves ./ paths from the .conanrc directory.
+                (stage / ".conanrc").write_text(
+                    f"conan_home=./{home.name}\n", encoding="ascii"
+                )
                 if _requires_token(location):
                     authentication = _execute(
                         ["gh", "auth", "token"],
@@ -865,11 +948,19 @@ class Conan:
                     f"        download(self, {location!r}, 'archive', retry=0)\n",
                     encoding="utf-8",
                 )
+                environment = {**self.environment, "CONAN_HOME": str(home)}
+                if "PATH" in environment:
+                    # Wrappers must still find tools relative to the caller's cwd.
+                    environment["PATH"] = os.pathsep.join(
+                        _absolute_path_entry(entry)
+                        for entry in environment["PATH"].split(os.pathsep)
+                    )
                 _execute(
                     [self.executable, "source", str(source), "-vwarning"],
-                    {**self.environment, "CONAN_HOME": str(home)},
+                    environment,
                     "fetch recipe archive",
                     _FETCH_ACTION,
+                    cwd=stage,
                 )
                 shutil.rmtree(home)
                 shutil.copyfile(source / "archive", destination)
@@ -890,15 +981,17 @@ def checked_conan(
     executable: Path | None = None,
     executable_label: str = "conan-executable override",
 ) -> Conan:
-    """Check the exact CLI pin and use the caller's input label in diagnostics."""
+    """Check the exact CLI pin, with an output-local home when HOME is unwritable."""
     environment = _dependency_environment(os.environ if environ is None else environ)
     environment["PYTHONIOENCODING"] = "utf-8"
+    home = Conan.home_from_environment(environment)
     operation = "check Conan version"
     if executable is None:
         action = f"install the pinned CLI with: uv tool install conan=={version}"
         command = shutil.which("conan", path=environment.get("PATH", os.defpath))
         if command is None:
             raise AshibaError(operation, "Conan CLI is unavailable", action)
+        command = str(Path(command).absolute())
     else:
         command = str(executable)
         action = (
@@ -919,25 +1012,18 @@ def checked_conan(
         environment["PATH"] = os.pathsep.join(
             filter(None, (os.path.dirname(sys.executable), environment.get("PATH")))
         )
-    if not environment.get("CONAN_HOME"):
-        home = Path(
+    if home is None:
+        user_home = Path(
             environment.get("HOME") or environment.get("USERPROFILE") or Path.home()
         )
-        if not os.access(home, os.W_OK):
-            environment["CONAN_HOME"] = str(output.resolve() / "home")
-    if environment.get("CONAN_HOME"):
-        try:
-            home = Path(environment["CONAN_HOME"]).resolve()
-            home.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            raise AshibaError(
-                operation,
-                "cannot create Conan home",
-                "make CONAN_HOME or the preparation output directory writable",
-            ) from None
+        if not os.access(user_home, os.W_OK):
+            home = output.resolve() / "home"
+        selected = home or user_home / ".conan2"
+    else:
+        selected = home
+    if home is not None:
         environment["CONAN_HOME"] = str(home)
     # Conan opens the home's package storage even to print its version.
-    selected = Path(environment.get("CONAN_HOME") or home / ".conan2")
     result = _execute(
         [command, "--version"],
         environment,

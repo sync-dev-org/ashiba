@@ -6,7 +6,7 @@ import platform
 import re
 import sys
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -49,7 +49,14 @@ _BUILD_CHOICES = (
     "package-storage",
     "remote-binaries",
 )
-_OVERRIDE_KEYS = {*_BUILD_CHOICES, "lockfile", "recipes", "conan-executable"}
+_OVERRIDE_KEYS = {
+    *_BUILD_CHOICES,
+    "lockfile",
+    "recipes",
+    "conan-executable",
+    "host-profile-overlays",
+    "build-profile-overlays",
+}
 _KEYS = {
     "consumer",
     "lockfile",
@@ -196,6 +203,8 @@ class Settings:
     remote_binaries: bool = False
     remotes: tuple[str, ...] = ("conancenter",)
     conan_executable: Path | None = None
+    host_profile_overlays: tuple[str, ...] = ()
+    build_profile_overlays: tuple[str, ...] = ()
 
     @property
     def recipe_directory(self) -> Path:
@@ -213,10 +222,12 @@ def load_settings(
     """Read a project directory or an explicit configuration file without writing.
 
     ``overrides`` uses the TOML key names for build choices, lockfile and recipes.
-    The Python-only ``conan-executable`` override takes an absolute path. Other
-    override paths are relative to the config directory. Archive locations in
-    external declarations are relative to the declaration file. Recipe
-    declarations are read when their contents are needed.
+    The Python-only ``conan-executable`` override takes an absolute path.
+    ``host-profile-overlays`` and ``build-profile-overlays`` take ordered
+    sequences of profile names or paths. Relative override paths are resolved
+    from the config directory. Archive locations in external declarations are
+    relative to the declaration file. Recipe declarations are read when their
+    contents are needed.
     """
     _choice(purpose, "purpose")
     file, document = _find_config(Path(project).resolve())
@@ -300,13 +311,15 @@ def _load_settings(
             _text(values, "host-profile"),
             root,
             "host-profile",
-            from_sdist=from_sdist and "host-profile" not in runtime_values,
+            from_sdist=from_sdist,
+            from_override="host-profile" in runtime_values,
         ),
         build_profile=_profile(
             _text(values, build_profile_key),
             root,
             "build-profile",
-            from_sdist=from_sdist and build_profile_key not in runtime_values,
+            from_sdist=from_sdist,
+            from_override=build_profile_key in runtime_values,
         ),
         options=_conan_values(values.get("options", {}), "options"),
         conf=_conan_values(values.get("conf", {}), "conf"),
@@ -329,6 +342,10 @@ def _load_settings(
         ),
         remotes=_remote_names(values.get("remotes", ["conancenter"])),
         conan_executable=_conan_executable(values),
+        host_profile_overlays=_profile_overlays(values, root, "host-profile-overlays"),
+        build_profile_overlays=_profile_overlays(
+            values, root, "build-profile-overlays"
+        ),
     )
 
 
@@ -623,12 +640,52 @@ def _path(
         ) from error
 
 
-def _profile(value: str, root: Path, key: str, *, from_sdist: bool) -> str:
-    if "/" in value or "\\" in value or value.startswith("."):
+def _profile(
+    value: str | Path,
+    root: Path,
+    key: str,
+    *,
+    from_sdist: bool,
+    from_override: bool,
+) -> str:
+    if (
+        isinstance(value, Path)
+        or "/" in value
+        or "\\" in value
+        or value.startswith(".")
+    ):
         return str(
-            _path(value, root, key, required=True, kind="file", from_sdist=from_sdist)
+            _path(
+                str(value),
+                root,
+                key,
+                required=True,
+                kind="file",
+                from_sdist=from_sdist,
+                from_override=from_override,
+            )
         )
     return value
+
+
+def _profile_overlays(
+    values: Mapping[str, object], root: Path, key: str
+) -> tuple[str, ...]:
+    profiles = values.get(key, ())
+    action = f"set {key} to a sequence of nonempty names or paths in overrides"
+    if not isinstance(profiles, Sequence) or isinstance(
+        profiles, (str, bytes, bytearray)
+    ):
+        _fail(f"{key} must be a sequence", action)
+    if not all(
+        isinstance(profile, (str, Path)) and str(profile).strip()
+        for profile in profiles
+    ):
+        _fail(f"{key} must contain only nonempty profile names or paths", action)
+    return tuple(
+        _profile(profile, root, key, from_sdist=False, from_override=True)
+        for profile in profiles
+    )
 
 
 def _conan_values(value: object, key: str) -> Mapping[str, str]:

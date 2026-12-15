@@ -33,6 +33,7 @@ __all__ = [
     "check_conan_home",
     "extract_recipe_archive",
     "conan_environment",
+    "supplied_toolchain",
     "get_requires_for_build_wheel",
     "get_requires_for_build_editable",
     "get_requires_for_build_sdist",
@@ -84,6 +85,57 @@ def _config(config_settings: _Config | None) -> dict[str, str | list[str]]:
     }
 
 
+class _BuildConfig(dict[str, str | list[str]]):
+    """Keep resolved settings for both toolchain selection and the build directory."""
+
+    def __init__(self, config: _Config, state: Literal["wheel", "editable"]) -> None:
+        from scikit_build_core.settings.skbuild_read_settings import SettingsReader
+
+        super().__init__(config)
+        self.native = SettingsReader.from_file(
+            "pyproject.toml", self, state=state
+        ).settings
+
+
+def supplied_toolchain(
+    hook: str, config_settings: _Config | None = None
+) -> Path | None:
+    """Return the caller's CMake toolchain without preparing dependencies.
+
+    The query uses the current project's pyproject.toml and environment, with
+    the same config settings as the wheel or editable build hook. Return None
+    if the caller supplied no toolchain. Raise AshibaError for other hooks.
+    """
+    if hook not in ("build_wheel", "build_editable"):
+        raise AshibaError(
+            "resolve supplied CMake toolchain",
+            f"unsupported build hook {hook!r}",
+            "pass 'build_wheel' or 'build_editable' as hook",
+        )
+
+    from scikit_build_core.builder.builder import get_cmake_args_from_settings
+    from scikit_build_core.builder.cmake_args import iter_cmake_defines
+
+    state = "wheel" if hook == "build_wheel" else "editable"
+    config = (
+        config_settings
+        if isinstance(config_settings, _BuildConfig)
+        else _BuildConfig(_config(config_settings), state)
+    )
+    native = config.native
+    supplied = (
+        native.cmake.define.get("CMAKE_TOOLCHAIN_FILE")
+        or native.cmake.toolchain_file
+        or os.environ.get("CMAKE_TOOLCHAIN_FILE")
+    )
+    # scikit-build-core appends cmake.args and CMAKE_ARGS after its
+    # dedicated toolchain and defines, so the last argument wins.
+    for define in iter_cmake_defines(get_cmake_args_from_settings(native, os.environ)):
+        if define.name == "CMAKE_TOOLCHAIN_FILE":
+            supplied = define.value
+    return Path(supplied) if supplied else None
+
+
 def _disable_cmake(config: dict[str, str | list[str]]) -> None:
     """Suppress native tools inside an environment restored by the caller."""
     config.update({"wheel.cmake": "false", "sdist.cmake": "false"})
@@ -91,7 +143,7 @@ def _disable_cmake(config: dict[str, str | list[str]]) -> None:
     os.environ.update(SKBUILD_WHEEL_CMAKE="false", SKBUILD_SDIST_CMAKE="false")
 
 
-def _check_generator(toolchain: Path, host_profile: str) -> None:
+def _check_generator(toolchain: Path, settings: Settings) -> None:
     """Check Conan's generated consumer preset before starting native tools."""
     presets = toolchain.parent / "CMakePresets.json"
     operation = "check consumer CMake generator"
@@ -106,13 +158,28 @@ def _check_generator(toolchain: Path, host_profile: str) -> None:
             "CMakePresets.json",
         ) from None
     if generator != _CMAKE_GENERATOR:
+        generator_conf = "tools.cmake.cmaketoolchain:generator"
+        if settings.host_profile_overlays:
+            profiles = ", ".join(
+                (settings.host_profile, *settings.host_profile_overlays)
+            )
+            action = (
+                f"remove broader generator entries (such as *:{generator_conf}) "
+                f"that apply to the consumer from [conf] in these host profiles "
+                f"(in order {profiles}). Use &:{generator_conf}={_CMAKE_GENERATOR} "
+                "to set the consumer generator"
+            )
+        else:
+            action = (
+                f"in host profile {settings.host_profile} [conf], set "
+                f"&:{generator_conf}={_CMAKE_GENERATOR}; "
+                "place the &: generator conf after broader generator conf entries"
+            )
         raise AshibaError(
             operation,
             f"Conan generated consumer CMake generator {generator!r}, "
             f"expected {_CMAKE_GENERATOR}",
-            f"in host profile {host_profile} [conf], set "
-            f"&:tools.cmake.cmaketoolchain:generator={_CMAKE_GENERATOR}; "
-            "place the &: generator conf after broader generator conf entries",
+            action,
         )
 
 
@@ -348,26 +415,9 @@ class Backend:
                 settings = self.settings
             else:
                 settings = load_settings(Path.cwd())
-            from scikit_build_core.builder.builder import get_cmake_args_from_settings
-            from scikit_build_core.builder.cmake_args import iter_cmake_defines
-            from scikit_build_core.settings.skbuild_read_settings import SettingsReader
-
             state = "wheel" if hook == "build_wheel" else "editable"
-            native = SettingsReader.from_file(
-                "pyproject.toml", config, state=state
-            ).settings
-            supplied = (
-                native.cmake.define.get("CMAKE_TOOLCHAIN_FILE")
-                or native.cmake.toolchain_file
-                or os.environ.get("CMAKE_TOOLCHAIN_FILE")
-            )
-            # scikit-build-core appends cmake.args and CMAKE_ARGS after its
-            # dedicated toolchain and defines, so the last argument wins.
-            for define in iter_cmake_defines(
-                get_cmake_args_from_settings(native, os.environ)
-            ):
-                if define.name == "CMAKE_TOOLCHAIN_FILE":
-                    supplied = define.value
+            build_config = _BuildConfig(config, state)
+            supplied = supplied_toolchain(hook, build_config)
             if not supplied:
                 settings = replace(
                     settings,
@@ -376,10 +426,7 @@ class Backend:
                         "&:tools.cmake.cmaketoolchain:generator": _CMAKE_GENERATOR,
                     },
                 )
-            result = prepare(
-                settings,
-                toolchain=Path(supplied) if supplied else None,
-            )
+            result = prepare(settings, toolchain=supplied)
             if result.toolchain is None:
                 raise AshibaError(
                     "prepare native build",
@@ -387,7 +434,7 @@ class Backend:
                     "select stage=all or stage=install for a wheel build",
                 )
             if not supplied:
-                _check_generator(result.toolchain, settings.host_profile)
+                _check_generator(result.toolchain, settings)
             with _environment(result.environment):
                 cmake, ninja = shutil.which("cmake"), shutil.which("ninja")
                 tool_action = (
@@ -423,7 +470,7 @@ class Backend:
                 )
                 config.setdefault("cmake.define.CMAKE_MAKE_PROGRAM", ninja)
                 with TemporaryDirectory(prefix="ashiba-build-") as temporary:
-                    config["build-dir"] = native.build_dir or str(
+                    config["build-dir"] = build_config.native.build_dir or str(
                         Path(temporary) / "native"
                     )
                     if self.configure is not None:
