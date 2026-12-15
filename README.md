@@ -17,7 +17,7 @@ requirements and put the wrapper on `backend-path`:
 
 ```toml
 [build-system]
-requires = ["ashiba==0.14.0", "conan==2.34.0"]
+requires = ["ashiba==0.15.0", "conan==2.34.0"]
 build-backend = "backend"
 backend-path = ["_build"]
 
@@ -668,7 +668,7 @@ for their public sources. Check `restore.json` from `fetch` and
 Install the tools for a standalone C++ project, then prepare its `ashiba.toml`:
 
 ```sh
-uv tool install ashiba==0.14.0
+uv tool install ashiba==0.15.0
 uv tool install conan==2.34.0
 ashiba prepare . --purpose cpp --stage all
 ```
@@ -789,8 +789,8 @@ Exit codes are `0` for success, `1` for a settings or preparation failure, and
 next action.
 
 When `conan install`, `conan graph info`, or `conan export` fails, preparation
-records Conan's standard output and standard error as UTF-8 under the selected
-output directory and includes the log path in the error:
+can record Conan's standard output and standard error as UTF-8 under the
+selected output directory and include the log path in the error.
 
 | Failed operation | Log file relative to the output directory |
 |---|---|
@@ -798,10 +798,30 @@ output directory and includes the log path in the error:
 | Build tool binary check (`conan graph info`) | `logs/check-build-tool-binaries.log` |
 | Recipe export (`conan export`) | `logs/export-recipe.log` |
 
-Each file contains the latest failure for that operation, with standard output
-followed by standard error. Read the log for Conan's explanation, then follow
-the error's next action. If the log cannot be written, the error still identifies
-the original failed operation and the log path that could not be written.
+Each file contains the last recorded failure for that operation, with standard
+output followed by standard error. Read the log for Conan's explanation, then
+follow the error's next action. If the log cannot be written, the error still
+identifies the original failed operation and the log path that could not be
+written.
+
+Preparation skips the log when it detects any of the following Conan
+authentication inputs or cannot determine whether they are present.
+
+- `CONAN_LOGIN_USERNAME` or `CONAN_PASSWORD` in Conan's environment, including
+  the forms with a remote name appended (for example, `CONAN_PASSWORD_MYREMOTE`).
+- `source_credentials.json`, `credentials.json`,
+  `extensions/plugins/auth_source.py`, or `extensions/plugins/auth_remote.py`
+  in the home Conan selects, including a home selected through `.conanrc`.
+- A saved remote login or a selected remote user reported by Conan. Preparation
+  checks saved logins only for commands without `--no-remote`.
+
+When preparation skips the log, it leaves any previous log in place. The
+current error reports the failed operation and next action without naming that
+file. Credentials embedded in URLs, client certificates and proxies configured
+in `global.conf`, netrc credentials, and authentication handled by consumer
+recipes are outside these checks. Raw logs can contain authentication values
+from those sources.
+
 Authenticated archive downloads, binary tool downloads, and binary restoration
 do not record command output. Do not embed credentials in Conan remote URLs;
 Conan may include those URLs in diagnostics. Use `conan remote login` instead.

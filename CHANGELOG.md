@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.15.0
+
+- Preparation skips the raw failure log for `conan install`, `conan graph info`,
+  and `conan export` when it detects Conan authentication inputs or cannot check
+  for them. The error still names the failed operation and next action.
+  Environments that keep authentication inputs configured also lose raw log
+  details for failures unrelated to authentication.
+
 ## 0.14.0
 
 - Python wrappers can override `lockfile` and `recipes` through

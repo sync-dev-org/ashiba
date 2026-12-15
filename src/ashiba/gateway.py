@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -45,6 +46,96 @@ _CATALOG_MISMATCH = re.compile(
     r"Binary cache restore failed: catalog SHA-256 mismatch: "
     r"expected ([0-9a-fA-F]{64}), actual ([0-9a-fA-F]{64})"
 )
+_CONAN_LOGIN_VARIABLE = re.compile(
+    r"(?:CONAN_LOGIN_USERNAME|CONAN_PASSWORD)(?:_.+)?", re.DOTALL
+)
+_CONAN_AUTH_FILES = (
+    "source_credentials.json",
+    "credentials.json",
+    "extensions/plugins/auth_source.py",
+    "extensions/plugins/auth_remote.py",
+)
+
+
+def _run(
+    command: list[str] | str,
+    environment: Mapping[str, str],
+    *,
+    timeout: int | None = 300,
+    **run_options,
+) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        command,
+        env=environment,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=timeout,
+        **run_options,
+    )
+
+
+def _conan_home_entry_exists(path: Path) -> bool:
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _can_log_conan_failure(
+    command: list[str], environment: Mapping[str, str], *, cwd: str | Path | None
+) -> bool:
+    if any(
+        _CONAN_LOGIN_VARIABLE.fullmatch(key.upper() if _WINDOWS else key)
+        for key in environment
+    ):
+        return False
+    executable = command[0]
+    try:
+        # Let Conan resolve .conanrc and inspect its login state. Probe diagnostics
+        # stay in memory and never enter the failure-log path.
+        selected = _run([executable, "config", "home"], environment, cwd=cwd)
+        if selected.returncode:
+            return False
+        location = selected.stdout.removesuffix("\n")
+        if "\n" in location or "\0" in location or "\ufffd" in location:
+            return False
+        home = Path(location)
+        if not home.is_absolute() or not stat.S_ISDIR(home.stat().st_mode):
+            return False
+        if any(_conan_home_entry_exists(home / entry) for entry in _CONAN_AUTH_FILES):
+            return False
+        if "--no-remote" in command[1:] or not _conan_home_entry_exists(
+            home / ".conan.db"
+        ):
+            return True
+        users = _run(
+            [executable, "remote", "list-users", "--format=json"], environment, cwd=cwd
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    if users.returncode:
+        return False
+    try:
+        remotes = json.loads(users.stdout)
+    except (ValueError, RecursionError):
+        return False
+    return (
+        isinstance(remotes, list)
+        and bool(remotes)
+        and all(
+            isinstance(remote, dict)
+            and isinstance(remote.get("name"), str)
+            and bool(remote["name"])
+            and remote.get("authenticated") is False
+            and "user_name" in remote
+            and remote["user_name"] is None
+            for remote in remotes
+        )
+    )
 
 
 def _execute(
@@ -59,23 +150,17 @@ def _execute(
     **run_options,
 ) -> subprocess.CompletedProcess:
     try:
-        result = subprocess.run(
-            command,
-            env=environment,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=timeout,
-            **run_options,
-        )
+        result = _run(command, environment, timeout=timeout, **run_options)
     except (OSError, subprocess.SubprocessError):
         raise AshibaError(
             operation, "external command could not complete", next_action
         ) from None
     if check and result.returncode:
-        if failure_log is not None:
+        if (
+            failure_log is not None
+            and isinstance(command, list)
+            and _can_log_conan_failure(command, environment, cwd=run_options.get("cwd"))
+        ):
             try:
                 failure_log.parent.mkdir(parents=True, exist_ok=True)
                 failure_log.write_text(

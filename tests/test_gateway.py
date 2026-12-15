@@ -603,6 +603,318 @@ def test_failed_conan_export_records_utf8_despite_the_callers_encoding(
     assert environment == before
 
 
+@pytest.fixture
+def failed_conan(tmp_path, monkeypatch):
+    """Fail a Conan operation while letting tests supply local query responses."""
+    home = tmp_path / "home"
+    home.mkdir()
+    environ = {"CONAN_HOME": str(home)}
+    responses = {("config", "home"): (0, f"{home}\n", "fixture home diagnostic")}
+    conan = gateway.Conan("fixture-conan", environ, tmp_path)
+
+    def run(command, **kwargs):
+        assert command[0] == conan.executable
+        assert kwargs["env"] is environ
+        if command[1] in {"export", "install", "graph"}:
+            return subprocess.CompletedProcess(command, 1, "stdout 診断", "stderr 診断")
+        return subprocess.CompletedProcess(command, *responses[tuple(command[1:])])
+
+    monkeypatch.setattr(subprocess, "run", run)
+    return conan, home, responses
+
+
+@pytest.mark.req("SP-ASHIBA-040")
+@pytest.mark.parametrize(
+    "operation, log_name",
+    [
+        ("install dependencies", "install-dependencies.log"),
+        ("check build tool binaries", "check-build-tool-binaries.log"),
+    ],
+)
+@pytest.mark.parametrize("has_credentials", [False, True], ids=["anonymous", "auth"])
+def test_failed_resolution_logs_both_streams_only_without_authentication(
+    failed_conan, tmp_path, operation, log_name, has_credentials
+):
+    """Install and graph info report a log only when its raw output was saved."""
+    conan, home, _ = failed_conan
+    if has_credentials:
+        (home / "source_credentials.json").touch()
+    log = tmp_path / "logs" / log_name
+    with pytest.raises(AshibaError) as caught:
+        if operation == "install dependencies":
+            conan.install((), tmp_path, offline=True)
+        else:
+            conan.require_cached_tools(())
+
+    assert caught.value.operation == operation
+    assert "ashiba prepare" in caught.value.next_action
+    if has_credentials:
+        assert not log.exists()
+        assert log.name not in str(caught.value)
+        assert "read the Conan log" not in caught.value.next_action
+        assert "診断" not in str(caught.value)
+    else:
+        assert log.read_text(encoding="utf-8") == "stdout 診断\nstderr 診断"
+        assert str(log) in str(caught.value)
+
+
+def export_failure(conan, output):
+    with pytest.raises(AshibaError) as caught:
+        conan.export_recipe(output, "broken/1.0#" + "0" * 32)
+    return caught.value
+
+
+def assert_export_failure_omits_log(error, log):
+    assert error.operation == "export recipe"
+    assert "locked reference" in error.next_action
+    assert "read the Conan log" not in error.next_action
+    assert log.name not in str(error)
+    assert "診断" not in str(error)
+    assert "fixture home diagnostic" not in str(error)
+    assert "fixture login diagnostic" not in str(error)
+
+
+@pytest.mark.req("SP-ASHIBA-040")
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "source_credentials.json",
+        "credentials.json",
+        "extensions/plugins/auth_source.py",
+        "extensions/plugins/auth_remote.py",
+    ],
+)
+def test_failed_export_does_not_record_output_with_a_conan_authentication_file(
+    failed_conan, tmp_path, entry
+):
+    """Each recognized credential or plugin file independently suppresses the log."""
+    conan, home, _ = failed_conan
+    path = home / entry
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch()
+
+    assert_export_failure_omits_log(
+        export_failure(conan, tmp_path), tmp_path / "logs" / "export-recipe.log"
+    )
+    assert not (tmp_path / "logs").exists()
+
+
+@pytest.mark.req("SP-ASHIBA-040")
+@pytest.mark.parametrize(
+    "key",
+    [
+        "CONAN_LOGIN_USERNAME",
+        "CONAN_LOGIN_USERNAME_EXAMPLE",
+        "CONAN_PASSWORD",
+        "CONAN_PASSWORD_EXAMPLE",
+        "conan_password_example",
+    ],
+)
+def test_failed_export_does_not_record_output_with_a_conan_login_environment_key(
+    failed_conan, tmp_path, monkeypatch, key
+):
+    """The presence of a global or per-remote login key is enough to omit the log."""
+    conan, _, responses = failed_conan
+    if key.islower():
+        monkeypatch.setattr(gateway, "_WINDOWS", True)
+    conan.environment[key] = ""
+    responses.clear()  # Login keys decide whether to log before any Conan query.
+
+    assert_export_failure_omits_log(
+        export_failure(conan, tmp_path), tmp_path / "logs" / "export-recipe.log"
+    )
+    assert not (tmp_path / "logs").exists()
+
+
+@pytest.mark.req("SP-ASHIBA-009")
+@pytest.mark.req("SP-ASHIBA-040")
+@pytest.mark.parametrize("operation", ["export", "install"])
+def test_failed_cache_only_commands_skip_saved_remote_login_checks(
+    failed_conan, tmp_path, monkeypatch, operation
+):
+    """A local export or offline install can log even when a login database exists."""
+    conan, home, _ = failed_conan
+    database = home / ".conan.db"
+    database.touch()
+    stat_path = Path.stat
+
+    def stat_without_login_database(path, **kwargs):
+        if path == database:
+            pytest.fail("a cache-only command must skip the remote login database")
+        return stat_path(path, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat_without_login_database)
+    if operation == "export":
+        error = export_failure(conan, tmp_path)
+        log = tmp_path / "logs" / "export-recipe.log"
+    else:
+        with pytest.raises(AshibaError) as caught:
+            conan.install(("--no-remote",), tmp_path, offline=True)
+        error = caught.value
+        log = tmp_path / "logs" / "install-dependencies.log"
+
+    assert str(log) in str(error)
+    assert log.read_text(encoding="utf-8") == "stdout 診断\nstderr 診断"
+
+
+@pytest.mark.req("SP-ASHIBA-040")
+@pytest.mark.parametrize(
+    ("exit_code", "reply"),
+    [
+        pytest.param(
+            0,
+            [{"name": "fixture", "user_name": None, "authenticated": True}],
+            id="authenticated",
+        ),
+        pytest.param(
+            0,
+            [{"name": "fixture", "user_name": "fixture-user", "authenticated": False}],
+            id="selected-user-only",
+        ),
+        pytest.param(1, "", id="query-failed"),
+        pytest.param(0, "unparseable fixture", id="invalid-json"),
+        pytest.param(
+            0,
+            "[" * 10_000 + "null" + "]" * 10_000,
+            id="deeply-nested-json",
+        ),
+        pytest.param(
+            0, [{"name": "fixture", "authenticated": False}], id="missing-user-field"
+        ),
+        pytest.param(
+            0,
+            [{"name": "fixture", "user_name": None, "authenticated": 0}],
+            id="non-boolean-authenticated",
+        ),
+        pytest.param(0, [], id="no-remote-records"),
+    ],
+)
+def test_failed_online_install_omits_log_for_present_or_uncertain_saved_login(
+    failed_conan, tmp_path, exit_code, reply
+):
+    """An existing login database permits logging only after confirming anonymity."""
+    conan, home, responses = failed_conan
+    (home / ".conan.db").touch()
+    responses["remote", "list-users", "--format=json"] = (
+        exit_code,
+        reply if isinstance(reply, str) else json.dumps(reply),
+        "fixture login diagnostic",
+    )
+
+    with pytest.raises(AshibaError) as caught:
+        conan.install((), tmp_path, offline=False)
+    assert caught.value.operation == "install dependencies"
+    assert "ashiba prepare --stage all" in caught.value.next_action
+    assert "read the Conan log" not in caught.value.next_action
+    assert "install-dependencies.log" not in str(caught.value)
+    assert "診断" not in str(caught.value)
+    assert "fixture login diagnostic" not in str(caught.value)
+    assert not (tmp_path / "logs").exists()
+
+
+@pytest.mark.req("SP-ASHIBA-040")
+@pytest.mark.parametrize("failure", ["home-query-failed", "invalid-home", "stat-error"])
+def test_failed_export_omits_log_when_home_authentication_cannot_be_checked(
+    failed_conan, tmp_path, monkeypatch, failure
+):
+    """Unusable home responses and filesystem errors leave raw output unrecorded."""
+    conan, home, responses = failed_conan
+    if failure == "home-query-failed":
+        responses["config", "home"] = (1, str(home), "fixture home diagnostic")
+    elif failure == "invalid-home":
+        responses["config", "home"] = (0, "relative-home\n", "fixture home diagnostic")
+    else:
+        stat_path = Path.stat
+
+        def stat_with_denied_credentials(path, **kwargs):
+            if path == home / "source_credentials.json":
+                raise PermissionError("fixture permission failure")
+            return stat_path(path, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", stat_with_denied_credentials)
+
+    assert_export_failure_omits_log(
+        export_failure(conan, tmp_path), tmp_path / "logs" / "export-recipe.log"
+    )
+    assert not (tmp_path / "logs").exists()
+
+
+@pytest.mark.req("SP-ASHIBA-040")
+def test_failed_export_with_authentication_preserves_the_previous_log(
+    failed_conan, tmp_path
+):
+    """An earlier log survives a later failure for which no output can be recorded."""
+    conan, home, _ = failed_conan
+    log = tmp_path / "logs" / "export-recipe.log"
+    log.parent.mkdir()
+    original = b"earlier failure\r\n"
+    log.write_bytes(original)
+    (home / "credentials.json").touch()
+
+    error = export_failure(conan, tmp_path)
+    assert log.read_bytes() == original
+    assert_export_failure_omits_log(error, log)
+
+
+@pytest.mark.req("SP-ASHIBA-040")
+@pytest.mark.parametrize("has_credentials", [False, True], ids=["anonymous", "auth"])
+def test_failed_online_install_checks_the_home_selected_by_conanrc(
+    tmp_path, environment, run_conan, monkeypatch, has_credentials
+):
+    """Conan can choose a different home whose login database may be anonymous."""
+    cwd = tmp_path / "checkout"
+    cwd.mkdir()
+    selected = tmp_path / "effective home"
+    (cwd / ".conanrc").write_text(
+        f"conan_home={selected.as_posix()}\n", encoding="utf-8"
+    )
+    monkeypatch.chdir(cwd)
+    conan = gateway.checked_conan(VERSION, tmp_path, environ=environment)
+    run_conan(
+        [conan.executable, "remote", "list-users", "--format=json"],
+        env=conan.environment,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert (selected / ".conan.db").is_file()
+    if has_credentials:
+        (selected / "credentials.json").touch()
+    queries = []
+
+    def run(command, **kwargs):
+        assert command[0] == conan.executable
+        assert kwargs["env"] is conan.environment
+        if command[1] == "install":
+            return subprocess.CompletedProcess(command, 1, "stdout 診断", "stderr 診断")
+        result = real_run(command, **kwargs)
+        if command[1:3] == ["remote", "list-users"]:
+            queries.append(json.loads(result.stdout))
+        return result
+
+    real_run = subprocess.run
+    monkeypatch.setattr(subprocess, "run", run)
+    log = tmp_path / "logs" / "install-dependencies.log"
+    with pytest.raises(AshibaError) as caught:
+        conan.install((), tmp_path, offline=False)
+    error = caught.value
+    if has_credentials:
+        assert error.operation == "install dependencies"
+        assert "ashiba prepare --stage all" in error.next_action
+        assert log.name not in str(error)
+        assert "診断" not in str(error)
+        assert not log.exists()
+        assert not queries
+    else:
+        assert str(log) in str(error)
+        assert log.read_text(encoding="utf-8") == "stdout 診断\nstderr 診断"
+        (users,) = queries
+        assert users
+        assert all(
+            row["authenticated"] is False and row["user_name"] is None for row in users
+        )
+
+
 def install_graph_arguments(root):
     """Name the consumer and profile of an install graph directory for Conan."""
     profile = str(root / "profile")
@@ -697,13 +1009,22 @@ def install_graph(install_graph_template, tmp_path, environment):
 
 @pytest.mark.req("SP-ASHIBA-038")
 @pytest.mark.parametrize(
-    "cached", [False, True], ids=["missing-binaries", "all-cached"]
+    "cached, has_credentials",
+    [
+        pytest.param(False, False, id="missing-binaries"),
+        pytest.param(True, False, id="all-cached"),
+        pytest.param(False, True, id="authentication-file-present"),
+    ],
 )
 def test_install_records_exact_graph_and_sorted_unique_built_references(
-    install_graph, monkeypatch, cached
+    install_graph, monkeypatch, cached, has_credentials
 ):
     """Install preserves Conan's JSON and reports only packages built from source."""
     conan, graph, output, expected = install_graph
+    if has_credentials:
+        (Path(conan.environment["CONAN_HOME"]) / "credentials.json").write_text(
+            "{}", encoding="utf-8"
+        )
     if cached:
         conan.install(graph, output, offline=False)
     stdout = []
