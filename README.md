@@ -17,7 +17,7 @@ requirements and put the wrapper on `backend-path`:
 
 ```toml
 [build-system]
-requires = ["ashiba==0.15.0", "conan==2.34.0"]
+requires = ["ashiba==0.16.0", "conan==2.34.0"]
 build-backend = "backend"
 backend-path = ["_build"]
 
@@ -668,7 +668,7 @@ for their public sources. Check `restore.json` from `fetch` and
 Install the tools for a standalone C++ project, then prepare its `ashiba.toml`:
 
 ```sh
-uv tool install ashiba==0.15.0
+uv tool install ashiba==0.16.0
 uv tool install conan==2.34.0
 ashiba prepare . --purpose cpp --stage all
 ```
@@ -719,6 +719,31 @@ Conan defaults to `<home>/p` when it has no `core.cache:storage_path` setting.
 Ashiba preserves that home's `global.conf`, including its modification time.
 If you omit both home and storage, ashiba uses `output/home` and
 `output/packages`.
+
+After checking the pinned Conan version, preparation runs `conan config home`
+with the same executable, child environment, and working directory.
+Preparation stops before configuring the cache or fetching dependencies if
+Conan reports a different home or ashiba cannot verify the result. If a
+`.conanrc` in the working directory or an ancestor selects another home,
+point it at the home chosen by `conan-home`, `ASHIBA_CONAN_HOME`, or
+`CONAN_HOME` as applicable. You can also remove the conflicting
+`conan_home` entry from `.conanrc` or choose the same home in ashiba.
+
+Wrappers that need the verified absolute path before preparation can call
+`ashiba.build.check_conan_home`:
+
+```python
+from ashiba.build import check_conan_home, load_settings
+
+settings = load_settings(".")
+home = check_conan_home(settings)
+```
+
+Use the same settings, environment, and working directory for the subsequent
+preparation. To supply a custom environment, pass the mapping as `environ`
+to `load_settings`, `check_conan_home`, and `prepare`. The wrapper check
+performs the version and home checks and raises `AshibaError` if they fail.
+Conan's `config home` can initialize `global.conf` in an empty Conan home.
 
 When the requested storage differs from Conan's effective path, ashiba writes
 `core.cache:storage_path` to `global.conf` and checks the effective path again

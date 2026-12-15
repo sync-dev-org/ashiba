@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.16.0
+
+- Add `ashiba.build.check_conan_home(settings, *, environ=None)` so wrappers
+  can obtain the verified absolute Conan home before preparing dependencies.
+- Preparation stops before configuring the cache or fetching dependencies if
+  the effective Conan home cannot be verified or differs from the selected
+  home. Builds that previously succeeded with a `.conanrc` selecting a
+  different home now stop. Align the `.conanrc` and ashiba home settings
+  before retrying.
+
 ## 0.15.0
 
 - Preparation skips the raw failure log for `conan install`, `conan graph info`,

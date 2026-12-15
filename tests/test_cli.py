@@ -71,6 +71,27 @@ def conan_calls(processes, command):
     ]
 
 
+@pytest.mark.req("SP-ASHIBA-055")
+def test_command_reports_the_home_mismatch_before_configuring_cache(
+    project, tmp_path, monkeypatch, processes, capsys
+):
+    """Command preparation stops when the working directory selects another home."""
+    actual = tmp_path / "other home"
+    (project / ".conanrc").write_text(
+        f"conan_home={actual.as_posix()}\n", encoding="utf-8"
+    )
+    monkeypatch.chdir(project)
+
+    assert cli.main(["prepare"]) == 1
+
+    captured = capsys.readouterr()
+    assert "check Conan home" in captured.err
+    assert str(project / "file-home") in captured.err
+    assert str(actual) in captured.err
+    assert [call[1:] for call in processes] == [["--version"], ["config", "home"]]
+    assert not (project / "file-out").exists()
+
+
 @pytest.mark.req("SP-ASHIBA-050")
 @pytest.mark.parametrize("generator", [None, "Ninja Multi-Config"])
 def test_command_preserves_the_msvc_consumers_generator(project, generator, capsys):

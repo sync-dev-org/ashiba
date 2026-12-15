@@ -17,6 +17,7 @@ from typing import Literal
 from ashiba.errors import AshibaError
 from ashiba.preparation import (
     PreparationResult,
+    check_conan_home,
     conan_environment,
     extract_recipe_archive,
     prepare,
@@ -29,6 +30,7 @@ __all__ = [
     "PreparationResult",
     "load_settings",
     "prepare",
+    "check_conan_home",
     "extract_recipe_archive",
     "conan_environment",
     "get_requires_for_build_wheel",

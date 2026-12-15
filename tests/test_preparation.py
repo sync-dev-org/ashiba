@@ -15,7 +15,7 @@ import threading
 import traceback
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 
 import pytest
@@ -783,6 +783,161 @@ def observe_processes(monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", run)
     return calls
+
+
+@pytest.fixture
+def conan_home_settings(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    return replace(
+        settings_fixture(tmp_path, {"requires": []}),
+        conan_home=tmp_path / "Home",
+        mode="offline",
+        stage="recipes",
+    )
+
+
+@pytest.mark.req("SP-ASHIBA-055")
+@pytest.mark.req("SP-ASHIBA-056")
+@pytest.mark.parametrize("operation", ["prepare", "check_conan_home"])
+def test_distinct_homes_are_rejected_when_path_comparison_ignores_case(
+    conan_home_settings, tmp_path, monkeypatch, operation
+):
+    """Windows path spelling can compare equal for distinct cache directories."""
+    chosen = conan_home_settings.conan_home
+    chosen.mkdir()
+    actual = tmp_path / "home"
+    if actual.exists():
+        # A case-insensitive filesystem needs separate parents for both entries.
+        actual = tmp_path / "effective" / "home"
+    actual.mkdir(parents=True)
+    assert not actual.samefile(chosen)
+    chosen, actual = chosen.resolve(), actual.resolve()
+    (tmp_path / ".conanrc").write_text(
+        f"conan_home={actual.as_posix()}\n", encoding="utf-8"
+    )
+    calls = observe_processes(monkeypatch)
+    real_eq = Path.__eq__
+    paths = {str(chosen), str(actual)}
+
+    def case_insensitive_eq(left, right):
+        if isinstance(right, Path) and {str(left), str(right)} == paths:
+            return PureWindowsPath(left.name) == PureWindowsPath(right.name)
+        return real_eq(left, right)
+
+    with monkeypatch.context() as windows_paths:
+        windows_paths.setattr(Path, "__eq__", case_insensitive_eq)
+        assert actual == chosen
+        with pytest.raises(AshibaError) as caught:
+            getattr(preparation, operation)(conan_home_settings)
+
+    assert caught.value.operation == "check Conan home"
+    assert str(chosen) in caught.value.reason
+    assert str(actual) in caught.value.reason
+    assert [call[1:] for call in calls] == [["--version"], ["config", "home"]]
+    assert not conan_home_settings.output.exists()
+
+
+@pytest.mark.req("SP-ASHIBA-055")
+@pytest.mark.req("SP-ASHIBA-056")
+def test_conan_home_check_accepts_a_symlink_to_the_selected_directory(
+    conan_home_settings, tmp_path
+):
+    """A .conanrc alias still identifies the directory used for preparation."""
+    chosen = conan_home_settings.conan_home
+    chosen.mkdir()
+    alias = tmp_path / "cache alias"
+    alias.symlink_to(chosen, target_is_directory=True)
+    (tmp_path / ".conanrc").write_text(
+        f"conan_home={alias.as_posix()}\n", encoding="utf-8"
+    )
+
+    assert preparation.check_conan_home(conan_home_settings) == chosen.resolve()
+    assert preparation.prepare(conan_home_settings).conan_home == chosen.resolve()
+
+
+@pytest.mark.req("SP-ASHIBA-055")
+@pytest.mark.req("SP-ASHIBA-056")
+@pytest.mark.parametrize("operation", ["prepare", "check_conan_home"])
+def test_conan_home_check_stops_if_the_directory_disappears_after_the_probe(
+    conan_home_settings, tmp_path, monkeypatch, operation
+):
+    """A successful probe cannot verify a home that has since disappeared."""
+    chosen = conan_home_settings.conan_home
+    real_run = subprocess.run
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command[1:])
+        result = real_run(command, **kwargs)
+        if command[1:] == ["config", "home"]:
+            assert result.returncode == 0
+            chosen.rename(tmp_path / "moved home")
+        return result
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    with pytest.raises(AshibaError) as caught:
+        getattr(preparation, operation)(conan_home_settings)
+
+    assert caught.value.operation == "check Conan home"
+    assert "could not verify" in caught.value.reason
+    assert str(chosen) in caught.value.reason
+    assert ".conanrc" in caught.value.next_action
+    assert calls == [["--version"], ["config", "home"]]
+    assert not conan_home_settings.output.exists()
+
+
+@pytest.mark.req("SP-ASHIBA-033")
+@pytest.mark.req("SP-ASHIBA-043")
+@pytest.mark.req("SP-ASHIBA-051")
+@pytest.mark.req("SP-ASHIBA-055")
+@pytest.mark.parametrize("stage", ["recipes", "fetch", "install", "all"])
+@pytest.mark.parametrize("rc_location", ["cwd", "parent"])
+def test_each_stage_checks_conans_home_before_configuring_cache(
+    native_project, tmp_path, monkeypatch, stage, rc_location
+):
+    """A stage returns matching paths and stops before any work on a mismatch."""
+    settings, env = native_project
+    actual = Path(env["CONAN_HOME"])
+    chosen = tmp_path / "different home"
+    chosen.mkdir()
+    (chosen / "global.conf").write_text("# selected configuration\n", encoding="utf-8")
+    storage = actual / "p"
+    configurations = [home / "global.conf" for home in (chosen, actual)]
+    for conf in configurations:
+        os.utime(conf, ns=(1_600_000_000_000_000_000,) * 2)
+    before = [(conf.read_bytes(), conf.stat().st_mtime_ns) for conf in configurations]
+    cwd = tmp_path / "Conan working directory"
+    cwd.mkdir()
+    conanrc = (cwd if rc_location == "cwd" else tmp_path) / ".conanrc"
+    conanrc.write_text(f"conan_home={actual.as_posix()}\n", encoding="utf-8")
+    monkeypatch.chdir(cwd)
+    calls = observe_processes(monkeypatch)
+    settings = replace(settings, stage=stage, package_storage=storage)
+
+    with pytest.raises(AshibaError) as caught:
+        preparation.prepare(replace(settings, conan_home=chosen), environ=env)
+
+    assert caught.value.operation == "check Conan home"
+    assert str(chosen) in caught.value.reason
+    assert str(actual) in caught.value.reason
+    assert all(
+        name in caught.value.next_action
+        for name in ("conan-home", "ASHIBA_CONAN_HOME", "CONAN_HOME", ".conanrc")
+    )
+    assert [call[1:] for call in calls] == [["--version"], ["config", "home"]]
+    assert not settings.output.exists()
+    assert [
+        (conf.read_bytes(), conf.stat().st_mtime_ns) for conf in configurations
+    ] == before
+
+    result = preparation.prepare(settings, environ=env)
+
+    assert result.conan_home == actual
+    assert result.package_storage == storage
+    assert [
+        (conf.read_bytes(), conf.stat().st_mtime_ns) for conf in configurations
+    ] == before
 
 
 @pytest.mark.req("SP-ASHIBA-014")

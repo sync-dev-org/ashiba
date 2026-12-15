@@ -77,6 +77,21 @@ def _run(
     )
 
 
+def _query_conan_home(
+    executable: str, environment: Mapping[str, str], *, cwd: str | Path | None
+) -> Path | None:
+    # Probe diagnostics stay out of both user-facing errors and failure logs.
+    try:
+        result = _run([executable, "config", "home"], environment, cwd=cwd)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    location = result.stdout.removesuffix("\n")
+    if result.returncode or any(char in location for char in "\r\n\0\ufffd"):
+        return None
+    home = Path(location)
+    return home if home.is_absolute() else None
+
+
 def _conan_home_entry_exists(path: Path) -> bool:
     try:
         path.stat()
@@ -94,17 +109,9 @@ def _can_log_conan_failure(
     ):
         return False
     executable = command[0]
+    home = _query_conan_home(executable, environment, cwd=cwd)
     try:
-        # Let Conan resolve .conanrc and inspect its login state. Probe diagnostics
-        # stay in memory and never enter the failure-log path.
-        selected = _run([executable, "config", "home"], environment, cwd=cwd)
-        if selected.returncode:
-            return False
-        location = selected.stdout.removesuffix("\n")
-        if "\n" in location or "\0" in location or "\ufffd" in location:
-            return False
-        home = Path(location)
-        if not home.is_absolute() or not stat.S_ISDIR(home.stat().st_mode):
+        if home is None or not stat.S_ISDIR(home.stat().st_mode):
             return False
         if any(_conan_home_entry_exists(home / entry) for entry in _CONAN_AUTH_FILES):
             return False
@@ -296,6 +303,10 @@ class Conan:
     executable: str
     environment: Mapping[str, str]
     _output: Path
+
+    def effective_home(self) -> Path | None:
+        """Ask this CLI which Conan home it uses in the current directory."""
+        return _query_conan_home(self.executable, self.environment, cwd=None)
 
     def restore_binaries(
         self,

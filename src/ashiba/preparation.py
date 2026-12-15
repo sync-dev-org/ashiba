@@ -19,6 +19,7 @@ from ashiba.settings import Settings
 
 __all__ = [
     "prepare",
+    "check_conan_home",
     "PreparationResult",
     "extract_recipe_archive",
     "conan_environment",
@@ -164,6 +165,57 @@ def _graph_arguments(settings: Settings) -> tuple[str, ...]:
     return tuple(arguments)
 
 
+def _conan_paths(
+    settings: Settings, environment: Mapping[str, str]
+) -> tuple[Path, Path | None]:
+    selected_home = settings.conan_home or environment.get("CONAN_HOME")
+    home = Path(selected_home or settings.output / "home").resolve()
+    storage = settings.package_storage
+    if storage is None and not selected_home:
+        storage = settings.output / "packages"
+    return home, storage
+
+
+def _checked_conan_for_home(
+    settings: Settings, environment: dict[str, str], home: Path
+) -> Conan:
+    environment["CONAN_HOME"] = str(home)
+    conan = checked_conan(settings.conan_version, settings.output, environ=environment)
+    actual = conan.effective_home()
+    action = "align conan-home, ASHIBA_CONAN_HOME, CONAN_HOME and .conanrc, then retry"
+    if actual is None:
+        raise AshibaError(
+            "check Conan home",
+            f"could not verify the Conan home selected for preparation ({home})",
+            action,
+        )
+    try:
+        if actual.samefile(home):
+            return conan
+    except (OSError, RuntimeError, ValueError):
+        raise AshibaError(
+            "check Conan home",
+            f"could not verify whether Conan's reported home ({actual}) "
+            f"matches the selected home ({home})",
+            action,
+        ) from None
+    raise AshibaError(
+        "check Conan home",
+        f"Conan uses {actual} instead of the selected home {home}",
+        action,
+    )
+
+
+def check_conan_home(
+    settings: Settings, *, environ: Mapping[str, str] | None = None
+) -> Path:
+    """Return the absolute Conan home verified under preparation's conditions."""
+    environment = dict(os.environ if environ is None else environ)
+    home, _ = _conan_paths(settings, environment)
+    _checked_conan_for_home(settings, environment, home)
+    return home
+
+
 def prepare(
     settings: Settings,
     *,
@@ -177,11 +229,7 @@ def prepare(
     no toolchain; install/all return the consumer's generated CMake toolchain.
     """
     environment = dict(os.environ if environ is None else environ)
-    selected_home = settings.conan_home or environment.get("CONAN_HOME")
-    home = Path(selected_home or settings.output / "home").resolve()
-    storage = settings.package_storage
-    if storage is None and not selected_home:
-        storage = settings.output / "packages"
+    home, storage = _conan_paths(settings, environment)
     if toolchain is not None:
         return PreparationResult(
             settings.output,
@@ -212,8 +260,7 @@ def prepare(
                 "set binaries to the archive declaration and select baseline "
                 "with --baseline or ASHIBA_BASELINE",
             )
-    environment["CONAN_HOME"] = str(home)
-    conan = checked_conan(settings.conan_version, settings.output, environ=environment)
+    conan = _checked_conan_for_home(settings, environment, home)
     try:
         settings.output.mkdir(parents=True, exist_ok=True)
     except OSError:

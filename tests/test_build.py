@@ -78,6 +78,201 @@ def observe_processes(monkeypatch):
     return calls
 
 
+@pytest.fixture
+def conan_home_settings(project):
+    """Load settings for a wrapper that does not need to prepare a graph."""
+    for name in ("conanfile.py", "conan.lock", "profile"):
+        (project / name).touch()
+    return build.load_settings(project, environ={})
+
+
+@pytest.mark.req("SP-ASHIBA-011")
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-017")
+@pytest.mark.req("SP-ASHIBA-056")
+@pytest.mark.parametrize("source", ["setting", "ashiba-env", "conan-env", "default"])
+def test_wrapper_checks_the_home_with_the_preparations_cli_environment_and_cwd(
+    conan_home_settings, project, tmp_path, monkeypatch, source
+):
+    """Only the pinned CLI's version and home probes run before preparation."""
+    settings = conan_home_settings
+    caller_path = os.pathsep.join((str(tmp_path / "first on PATH"), os.environ["PATH"]))
+    conan = shutil.which("conan", path=caller_path)
+    assert conan is not None
+    ignored = (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CEILING_DIRECTORIES",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+    )
+    environ = {name: "fixture" for name in ignored}
+    environ.update(
+        (name, os.environ[name])
+        for name in ("SYSTEMROOT", "WINDIR")
+        if name in os.environ
+    )
+    environ["PATH"] = caller_path
+    chosen = tmp_path / "wrapper home"
+    if source != "default":
+        environ["CONAN_HOME"] = str(chosen)
+    if source in ("setting", "ashiba-env"):
+        environ["CONAN_HOME"] = str(tmp_path / "lower priority home")
+        chosen = tmp_path / "higher priority home"
+        if source == "setting":
+            settings = replace(settings, conan_home=chosen)
+        else:
+            environ["ASHIBA_CONAN_HOME"] = str(chosen)
+            settings = build.load_settings(project, environ=environ)
+    if source == "default":
+        chosen = settings.output / "home"
+    before = dict(environ)
+    caller = dict(os.environ)
+    expected_path = caller_path
+    if os.name == "nt":
+        expected_path = os.pathsep.join((str(Path(sys.executable).parent), caller_path))
+    calls = []
+    real_run = subprocess.run
+
+    def run(command, **kwargs):
+        child = kwargs["env"]
+        assert not child.keys() & set(ignored)
+        assert child["CONAN_HOME"] == str(chosen)
+        assert child["PATH"] == expected_path
+        assert Path(kwargs.get("cwd") or Path.cwd()) == project
+        calls.append((command, dict(child)))
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    assert build.check_conan_home(settings, environ=environ) == chosen
+    assert [command for command, _ in calls] == [
+        [conan, "--version"],
+        [conan, "config", "home"],
+    ]
+    assert calls[0][1] == calls[1][1]
+    assert (chosen / "global.conf").is_file()
+    assert not (settings.output / "packages").exists()
+    assert environ == before
+    assert_environment_restored(caller)
+
+
+@pytest.mark.req("SP-ASHIBA-056")
+def test_wrapper_stops_when_cwd_selects_a_different_home(
+    conan_home_settings, project, tmp_path, monkeypatch
+):
+    """An ancestor of the working directory can override the wrapper's home."""
+    chosen = tmp_path / "selected home"
+    actual = tmp_path / "effective home"
+    (tmp_path / ".conanrc").write_text(
+        f"conan_home={actual.as_posix()}\n", encoding="utf-8"
+    )
+    calls = observe_processes(monkeypatch)
+
+    with pytest.raises(AshibaError) as caught:
+        build.check_conan_home(replace(conan_home_settings, conan_home=chosen))
+
+    assert caught.value.operation == "check Conan home"
+    assert str(chosen) in caught.value.reason and str(actual) in caught.value.reason
+    assert ".conanrc" in caught.value.next_action
+    assert [call[1:] for call in calls] == [["--version"], ["config", "home"]]
+    assert Path.cwd() == project
+
+
+@pytest.mark.req("SP-ASHIBA-007")
+@pytest.mark.req("SP-ASHIBA-040")
+@pytest.mark.req("SP-ASHIBA-056")
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "version",
+        "nonzero",
+        "timeout",
+        "empty",
+        "multiple",
+        "relative",
+        "nul",
+        "decoding",
+    ],
+)
+def test_wrapper_stops_without_disclosing_failed_home_probe_output(
+    conan_home_settings, tmp_path, monkeypatch, capsys, failure
+):
+    """An unreadable or invalid result never becomes a verified home or a log."""
+    chosen = tmp_path / "selected home"
+    settings = replace(conan_home_settings, conan_home=chosen)
+    if failure == "version":
+        settings = replace(settings, conan_version="9.9.9")
+    diagnostic = "fixture private probe diagnostic"
+    calls = []
+    real_run = subprocess.run
+
+    def run(command, **kwargs):
+        calls.append(command[1:])
+        if command[1:] != ["config", "home"]:
+            return real_run(command, **kwargs)
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(
+                command, 300, output=diagnostic, stderr=diagnostic
+            )
+        stdout = {
+            "nonzero": f"{chosen}\n",
+            "empty": "",
+            "multiple": f"{chosen}\n{diagnostic}\n",
+            "relative": diagnostic,
+            "nul": f"{chosen}\0{diagnostic}",
+            "decoding": f"{chosen}\ufffd{diagnostic}",
+        }[failure]
+        return subprocess.CompletedProcess(
+            command, int(failure == "nonzero"), stdout, diagnostic
+        )
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    with pytest.raises(AshibaError) as caught:
+        build.check_conan_home(settings)
+
+    if failure == "version":
+        assert caught.value.operation == "check Conan version"
+        assert calls == [["--version"]]
+    else:
+        assert caught.value.operation == "check Conan home"
+        assert str(chosen) in caught.value.reason
+        assert ".conanrc" in caught.value.next_action
+        assert calls == [["--version"], ["config", "home"]]
+    captured = capsys.readouterr()
+    assert diagnostic not in str(caught.value) + captured.out + captured.err
+    assert not (settings.output / "logs").exists()
+
+
+@pytest.mark.req("SP-ASHIBA-015")
+@pytest.mark.req("SP-ASHIBA-055")
+def test_wheel_stops_for_a_different_conan_home_before_installing(
+    conan_home_settings, project, tmp_path, monkeypatch
+):
+    """The normal wheel hook checks the home before doing dependency work."""
+    chosen = tmp_path / "selected home"
+    actual = tmp_path / "effective home"
+    (project / ".conanrc").write_text(
+        f"conan_home={actual.as_posix()}\n", encoding="utf-8"
+    )
+    settings = replace(conan_home_settings, conan_home=chosen, mode="offline")
+    calls = observe_processes(monkeypatch)
+
+    with pytest.raises(AshibaError) as caught:
+        build.Backend(settings=settings).build_wheel(tmp_path / "dist")
+
+    assert caught.value.operation == "check Conan home"
+    assert [call[1:] for call in calls] == [["--version"], ["config", "home"]]
+    assert not (tmp_path / "dist").exists()
+
+
 @pytest.fixture(scope="session")
 def native_compiler_paths():
     """Windows native tests require the INCLUDE and LIB inherited from vcvars64."""
