@@ -46,7 +46,7 @@ depends_on = ["ashiba.preparation", "ashiba.settings", "ashiba.errors"]
 
 [[interfaces]]
 from = ['^ashiba\.settings$']
-expose = ['^Settings$', '^RecipeArchive$', '^BinaryRestore$', '^load_settings$', '^load_sdist_settings$', '^SdistRecipeSettings$', '^load_sdist_recipe_settings$', '^recipe_platform$']
+expose = ['^Settings$', '^RecipeArchive$', '^BinaryRestore$', '^load_settings$', '^load_sdist_settings$', '^SdistRecipeSettings$', '^load_sdist_recipe_settings$', '^recipe_platform$', '^conan_home_for_process$']
 
 [[interfaces]]
 from = ['^ashiba\.errors$']

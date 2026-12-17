@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.20.1
+
+- Preserve trailing path separators when passing a Conan home selected through
+  `conan-home`, `ASHIBA_CONAN_HOME`, or a Python settings override to Conan.
+  Cache templates that depend on the trailing separator keep using the same
+  package storage as a direct Conan invocation.
+
 ## 0.20.0
 
 - Bundle locked recipe exports from every configured wheel platform that

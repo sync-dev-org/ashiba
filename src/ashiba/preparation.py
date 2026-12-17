@@ -20,6 +20,7 @@ from ashiba.settings import (
     RecipeArchive,
     SdistRecipeSettings,
     Settings,
+    conan_home_for_process,
     recipe_platform,
 )
 
@@ -190,8 +191,9 @@ def _conan_paths(
     allow_invalid_home: bool = False,
 ) -> tuple[str, Path | None]:
     storage = settings.package_storage
-    if settings.conan_home is not None:
-        home = settings.conan_home.absolute()
+    configured_home = conan_home_for_process(settings)
+    if configured_home is not None:
+        home = Path(configured_home)
         source = "conan-home or ASHIBA_CONAN_HOME"
     else:
         environment_home = Conan.home_from_environment(
@@ -211,7 +213,7 @@ def _conan_paths(
     resolved = home.resolve()
     if resolved != home:
         Conan.validate_home(resolved, source)
-    return str(resolved if settings.conan_home is None else home), storage
+    return (str(resolved) if configured_home is None else configured_home), storage
 
 
 def _checked_conan_for_home(

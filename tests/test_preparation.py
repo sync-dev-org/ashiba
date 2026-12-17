@@ -1119,6 +1119,95 @@ def test_conan_home_keeps_the_trailing_separator_and_package_storage(
     assert conan_reported_storage(run_conan, environment) == storage.resolve()
 
 
+@pytest.mark.req("SP-ASHIBA-062")
+@pytest.mark.parametrize(
+    ("source", "suffix", "explicit_storage"),
+    [
+        pytest.param(
+            "environment",
+            "/",
+            False,
+            id="implicit-storage",
+            marks=pytest.mark.req("SP-ASHIBA-051"),
+        ),
+        pytest.param(
+            "environment",
+            "/",
+            True,
+            id="explicit-storage",
+            marks=pytest.mark.req("SP-ASHIBA-043"),
+        ),
+        pytest.param(
+            "environment",
+            "",
+            False,
+            id="no-separator",
+            marks=pytest.mark.req("SP-ASHIBA-051"),
+        ),
+        pytest.param(
+            "file", "/", False, id="file", marks=pytest.mark.req("SP-ASHIBA-051")
+        ),
+        pytest.param(
+            "override",
+            os.sep * 2,
+            False,
+            id="override",
+            marks=pytest.mark.req("SP-ASHIBA-051"),
+        ),
+    ],
+)
+def test_configured_conan_home_preserves_template_storage(
+    tmp_path,
+    monkeypatch,
+    conan_home_arguments,
+    run_conan,
+    source,
+    suffix,
+    explicit_storage,
+):
+    """A configured Conan home uses the same package storage as direct Conan."""
+    project = tmp_path / "project"
+    project.mkdir()
+    settings_fixture(project, {"requires": []})
+    monkeypatch.chdir(tmp_path)
+    home = project / "recipe cache"
+    home.mkdir()
+    configuration = home / "global.conf"
+    template = b'core.cache:storage_path={{ os.getenv("CONAN_HOME") }}p\n'
+    configuration.write_bytes(template)
+    expected_home = f"{home}{suffix}"
+    storage = home / "p" if suffix else home.with_name(f"{home.name}p")
+    environment = {
+        name: os.environ[name]
+        for name in ("PATH", "SYSTEMROOT", "WINDIR")
+        if name in os.environ
+    }
+    environment["CONAN_HOME"] = str(tmp_path / "other home")
+    overrides = {"mode": "offline", "stage": "recipes"}
+    if source == "environment":
+        environment["ASHIBA_CONAN_HOME"] = expected_home
+    elif source == "file":
+        with (project / "ashiba.toml").open("a", encoding="utf-8") as stream:
+            stream.write(f"conan-home = {json.dumps(home.name + suffix)}\n")
+    else:
+        overrides["conan-home"] = home.name + suffix
+    if explicit_storage:
+        environment["ASHIBA_PACKAGE_STORAGE"] = str(storage)
+
+    settings = load_settings(project, overrides=overrides, environ=environment)
+    result = preparation.prepare(settings, environ=environment)
+
+    assert configuration.read_bytes() == template
+    assert result.package_storage == storage.resolve()
+    assert (storage / "cache.sqlite3").is_file()
+    assert result.conan_home == home
+    assert conan_home_arguments and set(conan_home_arguments) == {expected_home}
+    assert (
+        conan_reported_storage(run_conan, {**environment, "CONAN_HOME": expected_home})
+        == result.package_storage
+    )
+
+
 @pytest.mark.req("SP-ASHIBA-051")
 @pytest.mark.req("SP-ASHIBA-062")
 @pytest.mark.parametrize("source", ["conan-home", "ASHIBA_CONAN_HOME"])

@@ -172,6 +172,63 @@ def test_wrapper_checks_the_home_with_the_preparations_cli_environment_and_cwd(
 
 
 @pytest.mark.req("SP-ASHIBA-056")
+@pytest.mark.req("SP-ASHIBA-062")
+def test_wrapper_reuses_configured_conan_home_for_preparation_and_extraction(
+    conan_home_settings, tmp_path, monkeypatch
+):
+    """A wrapper's home lookup, preparation and extraction use the same Conan home."""
+    home = tmp_path / "wrapper cache"
+    selected = f"{home}/"
+    environment = {
+        name: os.environ[name]
+        for name in ("PATH", "SYSTEMROOT", "WINDIR")
+        if name in os.environ
+    }
+    environment["ASHIBA_CONAN_HOME"] = selected
+    settings = build.load_settings(conan_home_settings.config_file, environ=environment)
+    settings = replace(settings, mode="offline", stage="recipes")
+    archive = tmp_path / "recipe.tar.gz"
+    recipe = b"from conan import ConanFile\n"
+    with tarfile.open(archive, "w:gz") as package:
+        entry = tarfile.TarInfo("recipes/sdk/conanfile.py")
+        entry.size = len(recipe)
+        package.addfile(entry, io.BytesIO(recipe))
+    calls = []
+    real_run = subprocess.run
+
+    def run(command, **kwargs):
+        if not isinstance(command, str) and Path(command[0]).stem == "conan":
+            calls.append((command[1:], kwargs["env"]["CONAN_HOME"]))
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    assert build.check_conan_home(settings, environ=environment) == home
+    assert calls == [(["--version"], selected), (["config", "home"], selected)]
+
+    calls.clear()
+    result = build.prepare(settings, environ=environment)
+    assert result.conan_home == home
+    assert calls and {value for _, value in calls} == {selected}
+
+    calls.clear()
+    destination = build.extract_recipe_archive(
+        archive,
+        hashlib.sha256(archive.read_bytes()).hexdigest(),
+        tmp_path / "extracted",
+        conan_version=settings.conan_version,
+        environ=result.environment,
+    )
+    assert (destination / "recipes" / "sdk" / "conanfile.py").read_bytes() == recipe
+    assert calls == [(["--version"], selected)]
+
+    calls.clear()
+    new_home = tmp_path / "replacement cache"
+    assert build.check_conan_home(replace(settings, conan_home=new_home)) == new_home
+    assert {value for _, value in calls} == {str(new_home)}
+
+
+@pytest.mark.req("SP-ASHIBA-056")
 def test_wrapper_stops_when_cwd_selects_a_different_home(
     conan_home_settings, project, tmp_path, monkeypatch
 ):

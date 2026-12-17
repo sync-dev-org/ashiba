@@ -24,6 +24,7 @@ __all__ = [
     "SdistRecipeSettings",
     "load_sdist_recipe_settings",
     "recipe_platform",
+    "conan_home_for_process",
 ]
 
 _RECIPE_DIRECTORY = "ashiba-recipes"
@@ -211,6 +212,9 @@ class Settings:
     build_profile_overlays: tuple[str, ...] = ()
     # Keep the row used for diagnostics when a wrapper copies the settings.
     _platform: str | None = field(default=None, kw_only=True, repr=False, compare=False)
+    _conan_home_spelling: tuple[Path, str] | None = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
 
     @property
     def recipe_directory(self) -> Path:
@@ -237,6 +241,9 @@ class SdistRecipeSettings:
     conan_home: Path | None
     package_storage: Path | None
     conan_executable: Path | None = None
+    _conan_home_spelling: tuple[Path, str] | None = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
 
     @classmethod
     def from_explicit(cls, settings: Settings | None, *, output: Path) -> Self | None:
@@ -264,7 +271,20 @@ class SdistRecipeSettings:
             conan_home=settings.conan_home,
             package_storage=settings.package_storage,
             conan_executable=settings.conan_executable,
+            _conan_home_spelling=settings._conan_home_spelling,
         )
+
+
+def conan_home_for_process(settings: Settings | SdistRecipeSettings) -> str | None:
+    """Return the configured path string to pass to Conan as CONAN_HOME."""
+    home = settings.conan_home
+    if home is None:
+        return None
+    spelling = settings._conan_home_spelling
+    # A wrapper can replace the original Path when copying the settings.
+    if spelling is not None and spelling[0] is home:
+        return spelling[1]
+    return str(home.absolute())
 
 
 def load_settings(
@@ -344,6 +364,7 @@ def load_sdist_recipe_settings(
         os.environ, ("mode", "conan-home", "package-storage")
     )
     try:
+        conan_home, conan_home_spelling = _read_conan_home(values, root)
         return SdistRecipeSettings(
             recipe_directory=root / _RECIPE_DIRECTORY,
             platform_locks=MappingProxyType(locks),
@@ -354,9 +375,8 @@ def load_sdist_recipe_settings(
             ),
             mode=_mode(values),
             output=output,
-            conan_home=_optional_path(
-                values, "conan-home", root, "directory", preserve_symlinks=True
-            ),
+            conan_home=conan_home,
+            _conan_home_spelling=conan_home_spelling,
             package_storage=_optional_path(
                 values, "package-storage", root, "directory"
             ),
@@ -444,6 +464,7 @@ def _load_settings(
         return None
     version = _conan_version(document, values, file.name == "pyproject.toml")
     binaries = _binaries(values.get("binaries"), root, from_sdist=from_sdist)
+    conan_home, conan_home_spelling = _read_conan_home(values, root)
     return Settings(
         config_file=file,
         purpose=purpose,
@@ -490,9 +511,8 @@ def _load_settings(
             "file",
             from_sdist=from_sdist and "baseline" not in runtime_values,
         ),
-        conan_home=_optional_path(
-            values, "conan-home", root, "directory", preserve_symlinks=True
-        ),
+        conan_home=conan_home,
+        _conan_home_spelling=conan_home_spelling,
         package_storage=_optional_path(values, "package-storage", root, "directory"),
         remote_binaries=_boolean(
             values.get("remote-binaries", False), "remote-binaries"
@@ -651,7 +671,6 @@ def _optional_path(
     kind: str,
     *,
     from_sdist: bool = False,
-    preserve_symlinks: bool = False,
 ) -> Path | None:
     if key not in values:
         return None
@@ -662,8 +681,23 @@ def _optional_path(
         required=kind == "file",
         kind=kind,
         from_sdist=from_sdist,
-        preserve_symlinks=preserve_symlinks,
     )
+
+
+def _read_conan_home(
+    values: Mapping[str, object], root: Path
+) -> tuple[Path | None, tuple[Path, str] | None]:
+    key = "conan-home"
+    if key not in values:
+        return None, None
+    value = _text(values, key)
+    home = _path(value, root, key, kind="directory", preserve_symlinks=True)
+    separators = os.sep + (os.altsep or "")
+    suffix = value[len(value.rstrip(separators)) :]
+    if not suffix:
+        return home, None
+    spelling = str(home).rstrip(separators) + suffix
+    return home, (home, spelling)
 
 
 def _table(value: object, key: str) -> dict:
