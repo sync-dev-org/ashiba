@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from fnmatch import fnmatchcase
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import TemporaryDirectory
 from typing import Literal
 
@@ -21,8 +21,14 @@ from ashiba.preparation import (
     conan_environment,
     extract_recipe_archive,
     prepare,
+    prepare_sdist_recipes,
 )
-from ashiba.settings import Settings, load_sdist_settings, load_settings
+from ashiba.settings import (
+    SdistRecipeSettings,
+    Settings,
+    load_sdist_recipe_settings,
+    load_settings,
+)
 
 __all__ = [
     "Backend",
@@ -504,40 +510,91 @@ class Backend:
         )
 
     def build_sdist(self, sdist_directory, config_settings=None):
-        with _environment():
+        with _environment(), TemporaryDirectory(prefix="ashiba-sdist-") as temporary:
             config = _config(config_settings)
-            if callable(self.settings):
-                settings = self.settings(config)
-            elif self.settings is not None:
-                settings = self.settings
-            else:
-                settings = load_sdist_settings(Path.cwd())
             delegate = _delegate()
-            if (
-                settings is None
-                or settings.recipes is None
-                or not settings.recipes.include_sdist
-            ):
-                return delegate.build_sdist(str(sdist_directory), config)
-            with TemporaryDirectory(prefix="ashiba-sdist-") as temporary:
-                result = prepare(
-                    replace(settings, stage="recipes", output=Path(temporary))
+            bundle = self._sdist_recipes(config, Path(temporary))
+            output = Path(sdist_directory)
+            original = output if bundle is None else Path(temporary) / "original"
+            name = delegate.build_sdist(str(original), config)
+            if bundle is not None:
+                recipe_directory, archives, verify = bundle
+                _bundle_recipes(
+                    original / name, output, recipe_directory, archives, verify
                 )
-                name = delegate.build_sdist(str(sdist_directory), config)
-                _bundle_recipes(Path(sdist_directory) / name, settings, result)
-                return name
+            return name
+
+    def _sdist_recipes(
+        self, config: _Config, output: Path
+    ) -> (
+        tuple[Path, Mapping[str, Path], Callable[[Callable[[str], Path]], None]] | None
+    ):
+        if self.settings is None:
+            settings = load_sdist_recipe_settings(Path.cwd(), output=output)
+        else:
+            explicit = (
+                self.settings(config) if callable(self.settings) else self.settings
+            )
+            settings = SdistRecipeSettings.from_explicit(explicit, output=output)
+        if settings is None:
+            return None
+        archives, verify = prepare_sdist_recipes(settings)
+        return settings.recipe_directory, archives, verify
+
+
+def _in_recipe_tree(
+    path: PurePosixPath, parent: PurePosixPath, archives: Mapping[str, Path]
+) -> bool:
+    """Select the same recipe names for replacement and verification."""
+    if not path.is_relative_to(parent):
+        return False
+    parts = path.relative_to(parent).parts
+    return bool(parts) and parts[0] in archives
+
+
+def _extract_sdist_recipe(
+    package: tarfile.TarFile, parent: PurePosixPath, name: str, destination: Path
+) -> Path:
+    """Copy only the one regular file for this name, without following links."""
+    target = parent / name / "recipe.tgz"
+    try:
+        matches = []
+        for member in package:
+            path = PurePosixPath(member.name)
+            if PureWindowsPath(member.name).anchor:
+                raise ValueError
+            if path.is_relative_to(parent / name):
+                matches.append(member)
+        (member,) = matches
+        if member.name != target.as_posix() or member.type != tarfile.REGTYPE:
+            raise ValueError
+        tarfile.data_filter(member, str(destination))
+        archive = destination / target
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        with package.extractfile(member) as source, archive.open("xb") as output:
+            shutil.copyfileobj(source, output)
+        return archive
+    except (OSError, ValueError, tarfile.TarError, KeyError):
+        raise AshibaError(
+            "extract sdist recipe",
+            f"expected exactly one regular file at {target}",
+            "check recipe paths and file types in the sdist",
+        ) from None
 
 
 def _bundle_recipes(
-    archive: Path, settings: Settings, result: PreparationResult
+    archive: Path,
+    output: Path,
+    recipe_directory: Path,
+    archives: Mapping[str, Path],
+    verify: Callable[[Callable[[str], Path]], None],
 ) -> None:
-    """Add prepared exports and export sources without staging in the source."""
+    """Publish only the finished tar whose saved recipes passed verification."""
     action = "check the sdist output directory and the locked recipe exports"
     try:
-        relative = settings.recipe_directory.relative_to(Path.cwd())
-        with TemporaryDirectory(
-            prefix=".ashiba-sdist-", dir=archive.parent
-        ) as temporary:
+        relative = recipe_directory.relative_to(Path.cwd())
+        output.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix=".ashiba-sdist-", dir=output) as temporary:
             replacement = Path(temporary) / archive.name
             with tarfile.open(archive) as original:
                 members = original.getmembers()
@@ -552,32 +609,47 @@ def _bundle_recipes(
                     ) as compressed,
                     tarfile.open(fileobj=compressed, mode="w") as bundled,
                 ):
-                    existing = {m.name for m in members}
+                    parent = PurePosixPath(root, relative.as_posix())
+                    replaced = {}
                     for member in members:
-                        data = original.extractfile(member) if member.isfile() else None
+                        path = PurePosixPath(member.name)
+                        if _in_recipe_tree(path, parent, archives) or (
+                            path == parent and not member.isdir()
+                        ):
+                            if member.isfile():
+                                replaced[member.name] = member
+                            continue
+                        if member.islnk() and member.linkname in replaced:
+                            # A retained hardlink needs the original file's bytes,
+                            # even if the new recipe supplies the same path.
+                            target = replaced[member.linkname]
+                            data = original.extractfile(target)
+                            member = member.replace(linkname="")
+                            member.pax_headers.pop("linkpath", None)
+                            member.type = tarfile.REGTYPE
+                            member.size = target.size
+                        else:
+                            data = (
+                                original.extractfile(member)
+                                if member.isfile()
+                                else None
+                            )
                         with data if data is not None else nullcontext() as source:
                             bundled.addfile(member, source)
-                    for name, folder in result.recipe_folders.items():
-                        destination = Path(root) / relative / name
-                        for source in sorted(folder.rglob("*")):
-                            target = (
-                                destination / source.relative_to(folder)
-                            ).as_posix()
-                            if target in existing:
-                                continue
-                            info = bundled.gettarinfo(source, arcname=target)
-                            info.uid = info.gid = 0
-                            info.uname = info.gname = ""
-                            info.mtime = timestamp
-                            info.mode = (
-                                0o755 if info.isdir() or info.mode & 0o111 else 0o644
-                            )
-                            if info.isfile():
-                                with source.open("rb") as data:
-                                    bundled.addfile(info, data)
-                            else:
-                                bundled.addfile(info)
-            replacement.replace(archive)
+                    for name, source in archives.items():
+                        target = parent / name / "recipe.tgz"
+                        info = tarfile.TarInfo(target.as_posix())
+                        info.mtime = timestamp
+                        info.size = source.stat().st_size
+                        with source.open("rb") as data:
+                            bundled.addfile(info, data)
+            with tarfile.open(replacement) as package:
+                verify(
+                    lambda name: _extract_sdist_recipe(
+                        package, parent, name, Path(temporary) / "extracted"
+                    )
+                )
+            replacement.replace(output / archive.name)
     except (OSError, ValueError, tarfile.TarError, StopIteration, IndexError):
         raise AshibaError(
             "bundle sdist recipes",

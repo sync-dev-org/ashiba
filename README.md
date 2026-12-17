@@ -17,7 +17,7 @@ requirements and put the wrapper on `backend-path`:
 
 ```toml
 [build-system]
-requires = ["ashiba==0.19.0", "conan==2.34.0"]
+requires = ["ashiba==0.20.0", "conan==2.34.0"]
 build-backend = "backend"
 backend-path = ["_build"]
 
@@ -432,6 +432,16 @@ an adjacent `../cpp/conan.lock` in a checkout must be included at
 `cpp/conan.lock` in the sdist. ashiba resolves these paths only within the
 sdist and stops with the setting name and expected path if an input is missing.
 
+Relative `output`, `conan-home`, and `package-storage` paths, including values
+from environment variables, start at the extracted sdist's directory when a
+frontend builds the wheel from an sdist (`uv build`, `python -m build`, and
+similar commands). PEP 517 hooks do not receive the location of the checkout
+that produced the sdist. To reuse a Conan home and package storage prepared in
+the checkout, pass their absolute paths through `ASHIBA_CONAN_HOME` and
+`ASHIBA_PACKAGE_STORAGE`. To verify that an sdist builds on its own, pass new
+absolute paths instead so that preparation does not rely on a cache from the
+checkout.
+
 | Key | Meaning |
 | --- | --- |
 | `consumer` | Required path to the Conan consumer file or directory. |
@@ -510,15 +520,16 @@ the empty purpose platform row inherits the Linux profiles and the purpose's
 output and options. For `ashiba.toml`, remove the `tool.ashiba.` prefix from
 these table names.
 
-Every base or selected purpose table that declares `platforms` must include a
-row for the running platform. A missing row stops settings loading and names
-the row to add; an empty row inherits the enclosing scope's values. Scopes
-without `platforms` use their ordinary settings. Unknown platform names and
-unsupported hosts stop loading when platform selection is requested. Platform
-rows cannot contain further `platforms` or `purposes` tables. Relative paths
-retain the configuration and external declaration directory rules; files for
-unselected platforms need not exist. Sdist recipe inclusion uses the same
-platform and purpose selection.
+When `load_settings` reads settings for the running platform, every base or
+selected purpose table that declares `platforms` must include a row for that
+platform. If a row is missing, ashiba stops and names the row to add. An
+empty row inherits the enclosing scope's values. Scopes without `platforms`
+use their ordinary settings. Unknown platform names and unsupported hosts
+stop loading when platform selection is requested. Platform rows cannot
+contain further `platforms` or `purposes` tables. Relative paths
+retain the configuration and external declaration directory rules. Files for
+unselected platforms need not exist. When creating an sdist, `Backend()`
+uses the configured `wheel` platforms and needs no row for the build host.
 
 ### Recipe archives
 
@@ -553,9 +564,8 @@ working directory.
 
 ashiba reads and validates the recipe declaration when preparation uses it.
 The `recipes` stage uses the declaration in every mode. Online `fetch` and
-`all` use it to prepare recipes. sdist creation uses it to decide whether to
-bundle the declared recipes. Setting `include-sdist = false` is enough to
-skip bundling, including when a Python wrapper supplies the settings.
+`all` use it to prepare recipes. During sdist creation, `include-sdist`
+controls whether a wheel platform contributes its declared recipes.
 Offline `fetch` and `all`, and `install` in every mode, can run with a prepared
 Conan cache even if the declaration file is missing. Displaying or comparing
 the settings also leaves the declaration unread.
@@ -566,9 +576,84 @@ and checks exported revisions against the lockfile. In online preparation,
 ashiba checks each bundled recipe against its locked revision. For each name
 without a bundled recipe, it uses the exact revision from the Conan cache
 when available. If any names are still missing, ashiba verifies and extracts
-the archive once. With `include-sdist = true`, sdist creation exports locked
-recipes and bundles them under `ashiba-recipes/`. The consumer must include
-its wrapper, source, profiles, and lockfile in the sdist as well.
+the archive once.
+
+With `Backend()`, sdist creation bundles locked recipe exports under
+`ashiba-recipes/` for every wheel platform with `include-sdist = true`,
+regardless of the build host. If both the base and wheel purpose have a
+platform table, only platforms present in both tables are used. With no
+platform tables or with explicit `Backend(settings=...)`, the backend uses a
+single setting. If a wrapper sets `recipes.names` to an empty tuple, ashiba
+returns the scikit-build-core sdist unchanged without reading the lockfile
+or running Conan. A recipe declaration in a configuration file requires
+a nonempty list of names when bundling is enabled.
+
+If any target platform locks a bundled recipe name to a different complete
+reference, sdist creation stops and reports the conflicting locks, including
+conflicts from platforms with `include-sdist = false`.
+
+`Backend()` selects the mode, Conan home, and package storage for the entire
+sdist build from one platform. It uses the host's settings if the host
+contributes recipes. Otherwise, it uses the first contributing platform in
+the supported order (Linux, Windows, macOS). `ASHIBA_MODE` overrides the mode
+in the file. Set `ASHIBA_MODE=offline` to build the whole sdist offline.
+`Backend(settings=...)` uses the mode in the settings supplied by the wrapper.
+Creating an sdist in release mode requires neither `binaries` nor `baseline`.
+
+Offline sdist creation uses only locked recipes already in the Conan cache,
+even when rebuilding from an extracted sdist. If a recipe is missing, rerun
+the same sdist build with `ASHIBA_MODE=development`. If the wrapper sets the
+mode, change that setting to `development`. To reuse the cache in a later
+offline build, select the same persistent Conan home and package storage
+for both builds.
+
+For each name, ashiba writes one file, `ashiba-recipes/<name>/recipe.tgz`.
+The pinned Conan CLI must support `conan cache save --no-source` (tested with
+Conan 2.34.0). The file contains the locked recipe's export, export sources,
+manifest, and recipe metadata. Check that the metadata is suitable for
+distribution. The archive excludes binaries and the working source directory.
+Conan can produce different bytes each time it saves a recipe, so repeated
+sdist builds can also differ byte for byte.
+
+Keep other inputs outside the directories of the recipes you bundle. The
+backend replaces each such directory in the sdist. Files hard-linked to
+replaced entries elsewhere in the sdist retain their original contents.
+
+In every mode, ashiba reads each saved recipe from the finished sdist before
+publishing it. It checks the archive members and the single recipe reference
+in `pkglist.json`, restores the recipe into a separate empty Conan home, and
+checks the complete reference against the lock. It requires the export and
+all export sources listed in the manifest and runs `conan cache check-integrity`.
+This verification uses no remotes or authentication. If any check fails,
+ashiba leaves any existing sdist untouched.
+
+In development and release modes, preparation from an extracted sdist
+performs the same checks before using the selected Conan cache. It reuses
+a complete entry, restores a missing entry, or fills in unfetched export
+sources with `conan cache restore`. The recipe's export hooks do not run
+during restoration. Offline preparation uses only the selected cache and
+does not restore bundles into it.
+
+If the selected cache is incomplete when saving a recipe or conflicts
+with the bundle during preparation, choose a complete cache. You can also
+set **both** `ASHIBA_CONAN_HOME` and `ASHIBA_PACKAGE_STORAGE` to empty
+directories and retry with `ASHIBA_MODE=development`. If a wrapper supplies
+these settings, change them in the wrapper. If the bundle itself is invalid,
+rebuild the sdist with a complete cache and the matching lock.
+
+A checkout or extracted sdist can supply `ashiba-recipes/<name>/conanfile.py`
+and its inputs. In this case ashiba exports a temporary copy and compares
+the resulting reference with the lock. Keep these inputs separate from
+`recipe.tgz`. A directory containing a saved recipe must contain only that
+regular file.
+
+For wrappers calling `prepare` with `stage="recipes"` and inclusion enabled,
+`recipe_folders` combines the export and export sources into one directory
+per name. Conflicting files at the same relative path stop this operation.
+The saved recipe in the sdist keeps the two trees separate.
+
+Include your backend wrapper, source, profiles, lockfiles, and external recipe
+declarations needed by the wheel builds in the sdist.
 
 ### Binary restoration
 
@@ -722,7 +807,7 @@ for their public sources. Check `restore.json` from `fetch` and
 Install the tools for a standalone C++ project, then prepare its `ashiba.toml`:
 
 ```sh
-uv tool install ashiba==0.19.0
+uv tool install ashiba==0.20.0
 uv tool install conan==2.34.0
 ashiba prepare . --purpose cpp --stage all
 ```
@@ -878,15 +963,25 @@ Exit codes are `0` for success, `1` for a settings or preparation failure, and
 `2` for invalid command arguments. Errors describe the failed operation and the
 next action.
 
-When `conan install`, `conan graph info`, or `conan export` fails, preparation
-can record Conan's standard output and standard error as UTF-8 under the
-selected output directory and include the log path in the error.
+When a Conan operation below fails, ashiba can record standard output and
+standard error as UTF-8 under the preparation output directory and include
+the log path in the error.
 
 | Failed operation | Log file relative to the output directory |
 |---|---|
 | Dependency installation (`conan install`) | `logs/install-dependencies.log` |
 | Build tool binary check (`conan graph info`) | `logs/check-build-tool-binaries.log` |
 | Recipe export (`conan export`) | `logs/export-recipe.log` |
+| Recipe cache lookup (`conan list` or `conan cache path`) | `logs/cache-path.log` |
+| Recipe integrity check (`conan cache check-integrity`) | `logs/check-recipe-integrity.log` |
+| Recipe archive creation and option check (`conan cache save`) | `logs/cache-save.log` |
+| Recipe restoration (`conan cache restore`) | `logs/cache-restore.log` |
+
+An expected cache miss or an absent optional export sources directory
+does not produce a log. When checking a bundled recipe in an isolated Conan
+home, ashiba checks that command's authentication inputs and writes eligible
+logs to the same preparation output directory. The sdist creation hook uses
+a temporary output directory and removes it, including its logs, on exit.
 
 Each file contains the last recorded failure for that operation, with standard
 output followed by standard error. Read the log for Conan's explanation, then

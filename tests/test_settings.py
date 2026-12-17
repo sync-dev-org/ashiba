@@ -12,7 +12,12 @@ from pathlib import Path
 import pytest
 
 from ashiba.errors import SettingsError
-from ashiba.settings import RecipeArchive, load_sdist_settings, load_settings
+from ashiba.settings import (
+    RecipeArchive,
+    load_sdist_recipe_settings,
+    load_sdist_settings,
+    load_settings,
+)
 
 
 def write_project(root, *, python=True, extra="", requires='"conan==2.15.1"'):
@@ -2030,3 +2035,92 @@ def test_sdist_uses_selected_platform_before_deciding_recipe_inclusion(
         "[tool.ashiba.platforms.windows-x86_64.recipes]\ninclude-sdist = false\n"
     )
     assert load_sdist_settings(tmp_path) is None
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.parametrize(
+    ("tables", "included", "locked", "cache_platform"),
+    [
+        pytest.param(
+            "[tool.ashiba.platforms.windows-x86_64]\n"
+            "[tool.ashiba.platforms.macos-aarch64]\n"
+            "recipes = { include-sdist = false }\n",
+            {"windows-x86_64": "base"},
+            {"windows-x86_64", "macos-aarch64"},
+            "windows-x86_64",
+            id="base-without-host",
+        ),
+        pytest.param(
+            "[tool.ashiba.purposes.wheel.platforms.linux-x86_64]\n"
+            "[tool.ashiba.purposes.wheel.platforms.macos-aarch64]\n"
+            'conan-home = ["not", "a", "path"]\n',
+            {"linux-x86_64": "base", "macos-aarch64": "base"},
+            {"linux-x86_64", "macos-aarch64"},
+            "linux-x86_64",
+            id="wheel-only",
+        ),
+        pytest.param(
+            "[tool.ashiba.platforms.linux-x86_64]\n"
+            'lockfile = "no-linux-input"\n'
+            "[tool.ashiba.platforms.windows-x86_64]\n"
+            'recipes = "no-windows-declaration"\n'
+            "[tool.ashiba.purposes.wheel.platforms.windows-x86_64]\n"
+            'lockfile = "windows.lock"\nrecipes = {location = "wheel.tgz", '
+            'sha256 = "' + "a" * 64 + '", names = ["wheel"], include-sdist = true}\n'
+            "[tool.ashiba.purposes.wheel.platforms.macos-aarch64]\n"
+            'lockfile = "no-macos-input"\n',
+            {"windows-x86_64": "wheel"},
+            {"windows-x86_64"},
+            "windows-x86_64",
+            id="intersection-and-override",
+        ),
+        pytest.param(
+            "",
+            {"wheel": "base"},
+            {"wheel"},
+            "wheel",
+            id="single-setting",
+        ),
+        pytest.param(
+            "[tool.ashiba.platforms.linux-x86_64]\n"
+            "[tool.ashiba.purposes.wheel.platforms.windows-x86_64]\n",
+            {},
+            set(),
+            None,
+            id="disjoint-tables",
+        ),
+    ],
+)
+def test_sdist_resolves_supported_wheel_rows_and_selects_one_conan_home(
+    tmp_path, monkeypatch, tables, included, locked, cache_platform
+):
+    """Inclusion uses inherited or overridden declarations on eligible wheel rows."""
+    monkeypatch.delenv("ASHIBA_CONAN_HOME", raising=False)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+    config = write_project(
+        tmp_path,
+        extra=(
+            'conan-home = "sdist-home"\n'
+            'recipes = { location = "base.tgz", sha256 = "'
+            + "a" * 64
+            + '", names = ["base"], include-sdist = true }\n'
+            + tables
+        ),
+    )
+    (tmp_path / "windows.lock").touch()
+    settings = load_sdist_recipe_settings(config, output=tmp_path / "sdist-output")
+    if cache_platform is None:
+        assert settings is None
+    else:
+        assert settings.platform == cache_platform
+        assert settings.conan_home == tmp_path / "sdist-home"
+        assert set(settings.platform_locks) == locked
+        assert {
+            name: archive.names[0] for name, archive in settings.recipe_archives.items()
+        } == included
+        if "wheel" in included.values():
+            assert (
+                settings.platform_locks["windows-x86_64"] == tmp_path / "windows.lock"
+            )

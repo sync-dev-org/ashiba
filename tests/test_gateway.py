@@ -591,6 +591,45 @@ def test_recipe_cache_lookup_uses_the_exact_exported_revision(
 
 
 @pytest.mark.req("SP-ASHIBA-008")
+@pytest.mark.req("SP-ASHIBA-040")
+@pytest.mark.parametrize("level", [None, "quiet"], ids=["default", "quiet"])
+@pytest.mark.parametrize("failure", ["exit", "json-error"])
+def test_failed_recipe_lookup_reports_the_log_instead_of_a_cache_miss(
+    tmp_path, environment, monkeypatch, level, failure
+):
+    """Both failed commands and errors in a successful listing stop preparation."""
+    environment.pop("CONAN_LOG_LEVEL", None)
+    if level:
+        environment["CONAN_LOG_LEVEL"] = level
+    output = tmp_path / "out"
+    conan = gateway.checked_conan(VERSION, output, environ=environment)
+    run = subprocess.run
+    stdout = (
+        json.dumps({"Local Cache": {"error": "lookup failed"}})
+        if failure == "json-error"
+        else ""
+    )
+    stderr = "" if level else "sample diagnostic"
+    failures = []
+
+    def fail_lookup(command, **kwargs):
+        if command[1] == "list":
+            failures.append(command)
+            return subprocess.CompletedProcess(
+                command, int(failure == "exit"), stdout, stderr
+            )
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fail_lookup)
+    with pytest.raises(AshibaError) as caught:
+        conan.recipe_cached("sdk/1.0#" + "0" * 32)
+    assert len(failures) == 1
+    log = output / "logs" / "cache-path.log"
+    assert str(log) in caught.value.reason and caught.value.next_action
+    assert log.read_text(encoding="utf-8") == stdout + "\n" + stderr
+
+
+@pytest.mark.req("SP-ASHIBA-008")
 @pytest.mark.parametrize(
     "reference",
     [
@@ -630,6 +669,9 @@ def test_failed_export_records_both_streams_or_reports_the_original_failure(
     tmp_path, environment, blocked_log
 ):
     """Failed exports preserve both streams or report a log write failure."""
+    if not blocked_log:
+        # The recorded log includes Conan's diagnostic for the raised exception.
+        environment.pop("CONAN_LOG_LEVEL", None)
     output = tmp_path / "preparation output"
     conan = gateway.checked_conan(VERSION, output, environ=environment)
     recipe = tmp_path / "broken-recipe"
@@ -666,6 +708,8 @@ def test_failed_conan_export_records_utf8_despite_the_callers_encoding(
     tmp_path, environment
 ):
     """Both output streams retain Unicode when the caller requests Latin-1."""
+    # Enable Conan's exception diagnostic alongside the recipe's own output.
+    environment.pop("CONAN_LOG_LEVEL", None)
     environment["PYTHONIOENCODING"] = "latin-1"
     before = dict(environment)
     output = tmp_path / "preparation output"
@@ -1882,11 +1926,17 @@ def test_recipe_source_folder_contains_the_exact_locked_export_sources(
 
 
 @pytest.mark.req("SP-ASHIBA-018")
-@pytest.mark.parametrize("empty", [False, True], ids=["absent", "empty"])
+@pytest.mark.parametrize(
+    "empty, quiet",
+    [(False, False), (True, False), (False, True)],
+    ids=["absent", "empty", "quiet-absent"],
+)
 def test_recipe_source_folder_is_optional_without_export_sources(
-    tmp_path, environment, empty, run_conan
+    tmp_path, environment, empty, quiet, run_conan
 ):
     """Absent and empty export-source directories do not change a recipe's contents."""
+    if quiet:
+        environment["CONAN_LOG_LEVEL"] = "quiet"
     recipe = tmp_path / "recipe"
     recipe.mkdir()
     (recipe / "conanfile.py").write_text(
@@ -1907,3 +1957,45 @@ def test_recipe_source_folder_is_optional_without_export_sources(
     if not empty:
         folder.rmdir()
     assert conan.recipe_source_folder(reference) is None
+    assert not (tmp_path / "out" / "logs").exists()
+
+
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.parametrize("problem", ["unexpected-layout", "unreadable-parent"])
+def test_recipe_sources_require_an_identifiable_readable_cache_entry(
+    tmp_path, environment, monkeypatch, problem
+):
+    """An unknown or inaccessible cache layout cannot establish absent sources."""
+    conan = gateway.checked_conan(VERSION, tmp_path / "out", environ=environment)
+    recipe = tmp_path / "recipe"
+    recipe.mkdir()
+    (recipe / "conanfile.py").write_text(
+        'from conan import ConanFile\nclass SDK(ConanFile):\n    name = "sdk"\n'
+    )
+    reference = conan.export_recipe(recipe, "sdk/1.2.3#" + "0" * 32)
+    export = conan.recipe_folder(reference)
+    if problem == "unexpected-layout":
+        unexpected = shutil.copytree(export, export.with_name("different"))
+        run = subprocess.run
+
+        def other_layout(command, **kwargs):
+            result = run(command, **kwargs)
+            if command[1:3] == ["cache", "path"]:
+                result.stdout = result.stdout.replace(str(export), str(unexpected))
+            return result
+
+        monkeypatch.setattr(subprocess, "run", other_layout)
+    else:
+        iterdir = Path.iterdir
+
+        def deny_parent(path):
+            if path == export.parent:
+                raise PermissionError
+            return iterdir(path)
+
+        monkeypatch.setattr(Path, "iterdir", deny_parent)
+    with pytest.raises(AshibaError) as caught:
+        conan.recipe_source_folder(reference)
+    assert caught.value.operation == "locate recipe export sources"
+    assert caught.value.next_action

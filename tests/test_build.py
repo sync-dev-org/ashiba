@@ -3,14 +3,17 @@
 import email
 import hashlib
 import importlib.util
+import io
 import json
 import os
+import platform
 import re
 import shlex
 import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import zipfile
 from dataclasses import replace
 from pathlib import Path
@@ -65,13 +68,18 @@ def project(tmp_path, monkeypatch):
     return root
 
 
-def observe_processes(monkeypatch):
+def observe_processes(monkeypatch, *, export_homes=None, restore_homes=None):
     """Retain command arguments, excluding environment mappings and secret values."""
     real_run = subprocess.run
     calls = []
 
     def run(command, **kwargs):
         calls.append(command)
+        if export_homes is not None and command[1:2] == ["export"]:
+            assert "--no-remote" in command
+            export_homes.append(Path(kwargs["env"]["CONAN_HOME"]))
+        if restore_homes is not None and command[1:3] == ["cache", "restore"]:
+            restore_homes.append(Path(kwargs["env"]["CONAN_HOME"]))
         return real_run(command, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", run)
@@ -2014,6 +2022,27 @@ def sdist_members(path):
         }
 
 
+def saved_files(archive, name):
+    """Read the two separate trees from a single bundled cache archive."""
+    root = archive.getnames()[0].split("/", 1)[0]
+    prefix = f"{root}/ashiba-recipes/{name}/"
+    members = [m for m in archive if m.name.startswith(prefix)]
+    assert [m.name for m in members] == [prefix + "recipe.tgz"]
+    assert members[0].isfile()
+    with tarfile.open(fileobj=archive.extractfile(members[0]), mode="r:gz") as cache:
+        listing = json.load(cache.extractfile("pkglist.json"))
+        (recipe,) = listing
+        assert recipe.split("/")[0] == name
+        (entry,) = listing[recipe]["revisions"].values()
+        assert not entry.get("packages")
+        folder = entry["recipe_folder"] + "/"
+        return {
+            m.name.removeprefix(folder): cache.extractfile(m).read()
+            for m in cache
+            if m.isfile() and m.name != "pkglist.json"
+        }
+
+
 def seed_conan(root):
     """Check the pinned CLI for the Conan home that holds the recipe export."""
     return checked_conan(
@@ -2114,19 +2143,18 @@ def test_sdist_uses_the_wrapper_recipe_declaration_from_an_install_setting(
     output = tmp_path / "sdist"
     name = build.Backend(settings=settings).build_sdist(output)
     with tarfile.open(output / name) as sdist:
-        root = name.removesuffix(".tar.gz")
-        member = sdist.extractfile(f"{root}/ashiba-recipes/sdk/conanfile.py")
-        assert member.read() == contents["conanfile.py"]
+        assert saved_files(sdist, "sdk")["e/conanfile.py"] == contents["conanfile.py"]
 
 
 @pytest.mark.req("SP-ASHIBA-018")
 @pytest.mark.req("SP-ASHIBA-034")
+@pytest.mark.req("SP-ASHIBA-063")
 @pytest.mark.parametrize("cached", [False, True], ids=["from-archive", "from-cache"])
 @pytest.mark.parametrize("binding", ["default", "object", "callable"])
 def test_sdist_bundles_locked_cache_exports_without_changing_source(
     project, recipe_project, tmp_path, monkeypatch, cached, binding
 ):
-    """A real sdist carries complete locked recipes and exports them in a fresh home."""
+    """A real sdist restores complete locked recipes in a fresh home."""
     conan, reference, contents, original_archive = recipe_project
     target_home = tmp_path / ("seed-home" if cached else "build-home")
     monkeypatch.setenv("CONAN_HOME", str(target_home))
@@ -2154,26 +2182,26 @@ def test_sdist_bundles_locked_cache_exports_without_changing_source(
     members = sdist_members(path)
     assert {n: members[n] for n in original_members} == original_members
     root = name.removesuffix(".tar.gz")
-    prefix = root + "/ashiba-recipes/sdk/"
-    included = {
-        n.removeprefix(prefix): data[-1]
-        for n, data in members.items()
-        if n.startswith(prefix) and data[-1] is not None
-    }
+    with tarfile.open(path) as archive:
+        included = saved_files(archive, "sdk")
     target_conan = checked_conan(
         "2.34.0",
         tmp_path / "check-output",
         environ={**os.environ, "CONAN_HOME": str(target_home)},
     )
     folder = target_conan.recipe_folder(reference)
+    assert (folder / "conanmanifest.txt").is_file()
     assert included == {
-        p.relative_to(folder).as_posix(): p.read_bytes()
+        "e/" + p.relative_to(folder).as_posix(): p.read_bytes()
         for p in folder.rglob("*")
         if p.is_file()
     }
-    assert {n: data for n, data in included.items() if n != "conanmanifest.txt"} == {
-        n: data for n, data in contents.items() if n != "conanmanifest.txt"
+    assert {k: v for k, v in included.items() if k != "e/conanmanifest.txt"} == {
+        "e/" + n: data for n, data in contents.items() if n != "conanmanifest.txt"
     }
+    assert sum(c[1] == "export" for c in calls) == int(not cached)
+    assert sum(c[1:3] == ["cache", "save"] and "--no-source" in c for c in calls) == 1
+    calls.clear()
     assert len(members) > len(original_members)
     assert before == {
         p.relative_to(project): p.read_bytes() if p.is_file() else None
@@ -2204,7 +2232,10 @@ def test_sdist_bundles_locked_cache_exports_without_changing_source(
     assert (
         result.recipe_folders["sdk"] / "patches/fix.patch"
     ).read_text() == "fixture patch\n"
-    assert not any(c[1] == "source" or Path(c[0]).stem == "gh" for c in calls)
+    assert not any(
+        c[1] in ("source", "export") or Path(c[0]).stem == "gh" for c in calls
+    )
+    assert sum(c[1:3] == ["cache", "restore"] for c in calls) == 2
 
 
 @pytest.mark.req("SP-ASHIBA-018")
@@ -2234,9 +2265,7 @@ def test_sdist_preserves_recipe_notice_when_prepared_in_a_fresh_home(
     root = name.removesuffix(".tar.gz")
     unpacked = tmp_path / "unpacked"
     with tarfile.open(tmp_path / "sdist" / name) as archive:
-        member = f"{root}/ashiba-recipes/sdk/{notice}"
-        assert member in archive.getnames()
-        assert archive.extractfile(member).read() == license_bytes
+        assert saved_files(archive, "sdk")["e/" + notice] == license_bytes
         archive.extractall(unpacked, filter="data")
     original_archive.unlink()
 
@@ -2303,9 +2332,9 @@ def test_sdist_bundles_user_only_references_for_preparation_in_a_fresh_cache(
         environ={**os.environ, "CONAN_HOME": str(tmp_path / "fresh-home")},
     )
     assert fresh.recipe_cached(reference)
-    assert any(command[1] == "export" for command in calls)
+    assert any(command[1:3] == ["cache", "restore"] for command in calls)
     assert not any(
-        command[1] in ("source", "install") or Path(command[0]).stem == "gh"
+        command[1] in ("export", "source", "install") or Path(command[0]).stem == "gh"
         for command in calls
     )
 
@@ -2326,6 +2355,35 @@ def test_sdist_without_inclusion_is_the_unmodified_backend_archive(
         tmp_path / "baseline" / baseline
     ).read_bytes()
     assert calls == []
+
+
+@pytest.mark.req("SP-ASHIBA-017")
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.parametrize("binding", ["object", "callable"])
+@pytest.mark.parametrize("case", ["valid", "missing-lock", "relative-home", "no-cli"])
+def test_wrapper_selecting_no_recipe_names_preserves_the_backend_archive(
+    project, recipe_project, tmp_path, monkeypatch, binding, case
+):
+    """A wrapper selecting no recipes gets the original sdist without using Conan."""
+    home = Path("relative-home") if case == "relative-home" else tmp_path / "new-home"
+    monkeypatch.setenv("CONAN_HOME", str(home))
+    monkeypatch.setenv("ASHIBA_PACKAGE_STORAGE", str(tmp_path / "packages"))
+    settings = build.load_settings(project)
+    empty = replace(settings, recipes=replace(settings.recipes, names=()))
+    if case == "missing-lock":
+        empty = replace(empty, lockfile=tmp_path / "absent.lock")
+    if case == "no-cli":
+        monkeypatch.setenv("PATH", str(tmp_path / "no-tools"))
+    backend = build.Backend(settings=empty if binding == "object" else lambda _: empty)
+    baseline = delegate.build_sdist(str(tmp_path / "baseline"))
+    calls = observe_processes(monkeypatch)
+    name = backend.build_sdist(tmp_path / "sdist")
+    assert (tmp_path / "sdist" / name).read_bytes() == (
+        tmp_path / "baseline" / baseline
+    ).read_bytes()
+    assert calls == []
+    assert not (home / "global.conf").exists()
+    assert not home.exists()
 
 
 @pytest.mark.req("SP-ASHIBA-017")
@@ -2369,7 +2427,7 @@ def test_sdist_default_and_wrapper_use_the_same_recipe_inclusion_flag(
 @pytest.mark.req("SP-ASHIBA-008")
 @pytest.mark.req("SP-ASHIBA-034")
 @pytest.mark.parametrize("cached", [False, True], ids=["from-archive", "from-cache"])
-def test_sdist_bundles_export_sources_and_reexports_the_locked_revision(
+def test_sdist_bundles_export_sources_and_restores_the_locked_revision(
     project, recipe_project, tmp_path, monkeypatch, cached
 ):
     """Exports and export sources retain their paths and revision in a fresh cache."""
@@ -2413,25 +2471,19 @@ def test_sdist_bundles_export_sources_and_reexports_the_locked_revision(
     assert {n: members[n] for n in original_members} == original_members
     root = name.removesuffix(".tar.gz")
     prefix = root + "/ashiba-recipes/sdk/"
-    for relative in (
-        "conanfile.py",
-        "conandata.yml",
-        "patches/fix.patch",
-        "sources/redist.json",
-        "sources/prepare.sh",
-    ):
-        assert members[prefix + relative][-1] == (source / relative).read_bytes()
-    assert prefix + "not-exported.txt" not in members
     timestamp = members[root + "/PKG-INFO"][2]
-    for member, metadata in members.items():
-        if member.startswith(prefix):
-            executable = os.name != "nt" and member.endswith("/sources/prepare.sh")
-            expected_mode = (
-                0o755 if executable or metadata[0] == tarfile.DIRTYPE else 0o644
-            )
-            assert metadata[1:7] == (expected_mode, timestamp, 0, 0, "", "")
+    assert members[prefix + "recipe.tgz"][1:7] == (0o644, timestamp, 0, 0, "", "")
     with tarfile.open(path) as archive:
-        assert archive.getnames().count(prefix + "patches/fix.patch") == 1
+        files = saved_files(archive, "sdk")
+        for relative in ("conanfile.py", "conandata.yml", "patches/fix.patch"):
+            assert files["e/" + relative] == (source / relative).read_bytes()
+        for relative in (
+            "patches/fix.patch",
+            "sources/redist.json",
+            "sources/prepare.sh",
+        ):
+            assert files["es/" + relative] == (source / relative).read_bytes()
+        assert "e/not-exported.txt" not in files
         archive.extractall(tmp_path / "unpacked", filter="data")
     assert before == {
         p.relative_to(project): p.read_bytes() if p.is_file() else None
@@ -2454,18 +2506,68 @@ def test_sdist_bundles_export_sources_and_reexports_the_locked_revision(
     assert (result.recipe_folders["sdk"] / "sources/redist.json").read_bytes() == (
         sources / "redist.json"
     ).read_bytes()
-    assert any(c[1] == "export" for c in calls)
+    script = fresh.recipe_source_folder(reference) / "sources/prepare.sh"
+    assert bool(script.stat().st_mode & 0o111) == (os.name != "nt")
+    assert sum(c[1] == "export" for c in calls) == int(not cached)
     assert not any(
         c[1] in ("install", "source") or Path(c[0]).stem == "gh" for c in calls
     )
 
 
 @pytest.mark.req("SP-ASHIBA-018")
-@pytest.mark.req("SP-ASHIBA-012")
-def test_sdist_rejects_different_export_and_export_source_contents(
-    project, recipe_project, tmp_path, monkeypatch
+@pytest.mark.req("SP-ASHIBA-040")
+def test_quiet_sdist_round_trip_without_export_sources(
+    recipe_project, tmp_path, monkeypatch
 ):
-    """A recipe with conflicting files cannot leave a successful sdist behind."""
+    """A quiet build and reader can populate empty caches without export sources."""
+    _, locked, contents, original = recipe_project
+    monkeypatch.setenv("CONAN_LOG_LEVEL", "quiet")
+    monkeypatch.setenv("CONAN_HOME", str(tmp_path / "writer"))
+    output = tmp_path / "sdist"
+    name = build.build_sdist(output)
+    original.unlink()
+    with tarfile.open(output / name) as package:
+        package.extractall(tmp_path / "unpacked", filter="data")
+    unpacked = tmp_path / "unpacked" / name.removesuffix(".tar.gz")
+    settings = build.load_settings(unpacked, overrides={"stage": "recipes"})
+    result = build.prepare(replace(settings, conan_home=tmp_path / "reader"))
+    assert result.recipe_references == (locked,)
+    assert (result.recipe_folders["sdk"] / "conanfile.py").read_bytes() == (
+        contents["conanfile.py"]
+    )
+    assert not (result.output / "logs").exists()
+
+
+def restore_distinct_trees(tmp_path, conan, reference):
+    """Restore both trees before requesting a combined folder for a wrapper."""
+    output = tmp_path / "sdist"
+    name = build.build_sdist(output)
+    with tarfile.open(output / name) as archive:
+        archive.extractall(tmp_path / "unpacked", filter="data")
+    unpacked = tmp_path / "unpacked" / name.removesuffix(".tar.gz")
+    settings = replace(
+        build.load_settings(unpacked),
+        stage="recipes",
+        output=tmp_path / "out",
+        conan_home=tmp_path / "reader",
+    )
+    result = build.prepare(
+        replace(settings, recipes=replace(settings.recipes, include_sdist=False))
+    )
+    fresh = checked_conan("2.34.0", result.output, environ=result.environment)
+    assert result.recipe_references == (reference,)
+    assert recipe_trees(fresh, reference) == recipe_trees(conan, reference)
+    return settings
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-017")
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.parametrize("conflict", ["patches/fix.patch", "conanmanifest.txt"])
+def test_sdist_preserves_different_export_and_export_source_contents(
+    project, recipe_project, tmp_path, monkeypatch, conflict
+):
+    """The two cache trees can share a path even when a wrapper cannot merge them."""
     conan, _, _, original_archive = recipe_project
     source = tmp_path / "recipes" / "sdk"
     with (source / "conanfile.py").open("a") as stream:
@@ -2474,21 +2576,20 @@ def test_sdist_rejects_different_export_and_export_source_contents(
             "        from conan.tools.files import save\n"
             "        import os\n"
             "        save(self, os.path.join(self.export_sources_folder,\n"
-            '             "patches", "fix.patch"), "different patch\\n")\n'
+            f'             "{conflict}"), "different patch\\n")\n'
         )
     reference = conan.export_recipe(source, "sdk/1.2.3#" + "0" * 32)
     (project / "conan.lock").write_text(json.dumps({"requires": [reference]}))
     original_archive.write_bytes(b"cache reuse must not read this archive")
     monkeypatch.setenv("CONAN_HOME", conan.environment["CONAN_HOME"])
     calls = observe_processes(monkeypatch)
-    output = tmp_path / "sdist"
+    settings = restore_distinct_trees(tmp_path, conan, reference)
     with pytest.raises(AshibaError) as caught:
-        build.build_sdist(str(output))
+        build.prepare(settings)
     error = caught.value
     assert "sdk" in error.reason
-    assert "patches/fix.patch" in error.reason
+    assert conflict in error.reason
     assert error.operation and error.next_action
-    assert not list(output.glob("*.tar.gz"))
     assert not any(c[1] in ("install", "source") for c in calls)
 
 
@@ -2496,7 +2597,7 @@ def test_sdist_rejects_different_export_and_export_source_contents(
 def test_sdist_preserves_matching_recipe_symlinks_and_the_locked_revision(
     project, recipe_project, tmp_path, monkeypatch
 ):
-    """Matching dangling and directory symlinks occur once and retain their targets."""
+    """Both cache trees retain the original link text after sdist extraction."""
     from dataclasses import replace
 
     conan, _, _, original_archive = recipe_project
@@ -2522,18 +2623,8 @@ def test_sdist_preserves_matching_recipe_symlinks_and_the_locked_revision(
     name = build.build_sdist(str(tmp_path / "sdist"))
     root = name.removesuffix(".tar.gz")
     with tarfile.open(tmp_path / "sdist" / name) as archive:
-        for relative, target in links.items():
-            member_name = f"{root}/ashiba-recipes/sdk/{relative}"
-            assert archive.getnames().count(member_name) == 1
-            member = archive.getmember(member_name)
-            assert member.issym()
-            assert member.linkname == target
-        # Conan hashes the literal link text. The tar filter keeps './' in the
-        # links of this locally generated fixture; the data filter normalizes it.
-        archive.extractall(tmp_path / "unpacked", filter="tar")
+        archive.extractall(tmp_path / "unpacked", filter="data")
     unpacked = tmp_path / "unpacked" / root
-    for relative, target in links.items():
-        assert os.readlink(unpacked / "ashiba-recipes" / "sdk" / relative) == target
     original_archive.unlink()
     result = build.prepare(
         replace(
@@ -2547,15 +2638,20 @@ def test_sdist_preserves_matching_recipe_symlinks_and_the_locked_revision(
     fresh = checked_conan("2.34.0", result.output, environ=result.environment)
     assert fresh.recipe_cached(reference)
     assert result.recipe_references == (reference,)
+    for relative, target in links.items():
+        assert os.readlink(fresh.recipe_source_folder(reference) / relative) == target
+        if relative != "source-only-link":
+            assert os.readlink(fresh.recipe_folder(reference) / relative) == target
 
 
 @pytest.mark.req("SP-ASHIBA-018")
 @pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.req("SP-ASHIBA-017")
 @pytest.mark.parametrize("conflict", ["different-link", "link-file", "link-directory"])
-def test_sdist_rejects_conflicting_recipe_symlinks_before_creating_archive(
+def test_sdist_preserves_different_links_in_separate_recipe_trees(
     project, recipe_project, tmp_path, monkeypatch, conflict
 ):
-    """Different link strings and link/type mismatches identify the recipe and path."""
+    """Different links remain distinct in the sdist and conflict in a merged folder."""
     conan, _, _, original_archive = recipe_project
     source = tmp_path / "recipes" / "sdk"
     if conflict == "link-directory":
@@ -2588,13 +2684,12 @@ def test_sdist_rejects_conflicting_recipe_symlinks_before_creating_archive(
     (project / "conan.lock").write_text(json.dumps({"requires": [reference]}))
     original_archive.write_bytes(b"cache reuse must not read this archive")
     monkeypatch.setenv("CONAN_HOME", conan.environment["CONAN_HOME"])
-    output = tmp_path / "sdist"
+    settings = restore_distinct_trees(tmp_path, conan, reference)
     with pytest.raises(AshibaError) as caught:
-        build.build_sdist(str(output))
+        build.prepare(settings)
     assert caught.value.operation == "bundle sdist recipes"
     assert "sdk" in caught.value.reason and "shared" in caught.value.reason
     assert caught.value.next_action
-    assert not list(output.glob("*.tar.gz"))
 
 
 @pytest.mark.req("SP-ASHIBA-013")
@@ -2775,3 +2870,2548 @@ def test_hook_and_wheel_command_use_the_same_platform_profiles(
     for install in installs:
         assert f"--profile:host={native_project / 'wheel-host'}" in install
         assert f"--profile:build={native_project / 'wheel-build'}" in install
+
+
+@pytest.fixture
+def wheel_platforms():
+    """Use the host's platform and a second wheel target."""
+    host = {
+        "linux": "linux-x86_64",
+        "win32": "windows-x86_64",
+        "darwin": "macos-aarch64",
+    }
+    return host[sys.platform], host["linux" if sys.platform == "darwin" else "darwin"]
+
+
+@pytest.mark.req("SP-ASHIBA-009")
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-017")
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-054")
+@pytest.mark.req("SP-ASHIBA-063")
+@pytest.mark.parametrize("mode_source", ["file", "environment", "object", "callable"])
+@pytest.mark.parametrize("available", ["missing", "cache", "sdist", "checkout"])
+def test_offline_sdist_requires_the_cached_recipe(
+    project,
+    recipe_project,
+    wheel_platforms,
+    tmp_path,
+    monkeypatch,
+    mode_source,
+    available,
+):
+    """Only the locked cache export can supply a recipe for an offline sdist."""
+    conan, reference, contents, recipe_archive = recipe_project
+    monkeypatch.delenv("ASHIBA_MODE", raising=False)
+    path = project / "pyproject.toml"
+    backend = build.Backend()
+    if mode_source == "file":
+        host, other = wheel_platforms
+        with path.open("a") as config:
+            config.write(
+                f"[tool.ashiba.purposes.wheel.platforms.{host}]\n"
+                'mode = "offline"\n'
+                f"[tool.ashiba.purposes.wheel.platforms.{other}]\n"
+                'mode = "development"\n'
+            )
+    elif mode_source == "environment":
+        path.write_text(
+            path.read_text().replace(
+                "[tool.ashiba]\n", '[tool.ashiba]\nmode = "release"\n'
+            )
+        )
+        monkeypatch.setenv("ASHIBA_MODE", "offline")
+    else:
+        monkeypatch.setenv("ASHIBA_MODE", "development")
+        settings = build.load_settings(project, overrides={"mode": "offline"})
+        backend = build.Backend(
+            settings=settings if mode_source == "object" else lambda config: settings
+        )
+    home = tmp_path / ("seed-home" if available == "cache" else "offline-home")
+    monkeypatch.setenv("CONAN_HOME", str(home))
+    if available in ("sdist", "checkout"):
+        shutil.copytree(
+            conan.recipe_folder(reference), project / "ashiba-recipes" / "sdk"
+        )
+    if available == "sdist":
+        (project / "PKG-INFO").touch()
+    restore_homes = []
+    calls = observe_processes(monkeypatch, restore_homes=restore_homes)
+    opened = []
+    open_archive = tarfile.open
+
+    def observe_archive(name=None, *args, **kwargs):
+        if name is not None and Path(name) == recipe_archive:
+            opened.append(recipe_archive)
+        return open_archive(name, *args, **kwargs)
+
+    monkeypatch.setattr(tarfile, "open", observe_archive)
+    output = tmp_path / "sdist"
+    if available != "cache":
+        with pytest.raises(AshibaError) as caught:
+            backend.build_sdist(output)
+        assert reference in caught.value.reason
+        action = caught.value.next_action
+        assert "sdist" in action and "ASHIBA_MODE=development" in action
+        if mode_source in ("object", "callable"):
+            assert "wrapper" in action and "mode" in action
+        assert not output.exists()
+    else:
+        name = backend.build_sdist(output)
+        with tarfile.open(output / name) as archive:
+            assert (
+                saved_files(archive, "sdk")["e/conanfile.py"]
+                == contents["conanfile.py"]
+            )
+    assert opened == []
+    assert not any(
+        Path(command[0]).stem == "gh" or command[1] in ("source", "remote", "install")
+        for command in calls
+    )
+    assert not any(c[1] == "export" for c in calls)
+    assert home not in restore_homes
+    assert len(restore_homes) == (1 if available == "cache" else 0)
+    assert all(not path.exists() for path in restore_homes)
+
+
+@pytest.mark.req("SP-ASHIBA-009")
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-054")
+@pytest.mark.parametrize("cache_state", ["empty", "different-revision"])
+def test_offline_recipe_stage_requires_the_exact_cached_revision(
+    project, recipe_project, tmp_path, monkeypatch, capsys, cache_state
+):
+    """The recipe stage cannot fill gaps in the offline cache from a local copy."""
+    conan, reference, _, archive = recipe_project
+    local = project / "ashiba-recipes" / "sdk"
+    shutil.copytree(conan.recipe_folder(reference), local)
+    monkeypatch.setenv("CONAN_HOME", str(tmp_path / "other-home"))
+    if cache_state == "different-revision":
+        other = tmp_path / "recipes" / "sdk"
+        with (other / "conanfile.py").open("a") as stream:
+            stream.write("# different revision\n")
+        cache = checked_conan("2.34.0", tmp_path / "other-output")
+        assert cache.export_recipe(other, reference) != reference
+    archive.unlink()
+    settings = build.load_settings(
+        project, overrides={"mode": "offline", "stage": "recipes"}
+    )
+    calls = observe_processes(monkeypatch)
+    with pytest.raises(AshibaError) as caught:
+        build.prepare(settings)
+    assert reference in caught.value.reason
+    assert (
+        cli.main(["prepare", "--purpose", "wheel", "--offline", "--stage", "recipes"])
+        == 1
+    )
+    message = capsys.readouterr().err
+    assert reference in message
+    assert "ashiba prepare --mode development --stage recipes" in message
+    assert "--purpose" in message and "cache" in message
+    if cache_state == "different-revision":
+        output = tmp_path / "sdist"
+        with pytest.raises(AshibaError) as caught:
+            build.Backend(settings=settings).build_sdist(output)
+        assert reference in caught.value.reason
+        assert not output.exists()
+    assert not any(c[1] in ("export", "source") for c in calls)
+
+
+@pytest.mark.req("SP-ASHIBA-014")
+@pytest.mark.req("SP-ASHIBA-017")
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-057")
+@pytest.mark.parametrize("binding", ["object", "callable"])
+def test_wrapper_release_sdist_needs_only_the_selected_recipe_inputs(
+    project,
+    recipe_project,
+    tmp_path,
+    monkeypatch,
+    selected_conan_with_path_decoy,
+    binding,
+):
+    """A release sdist uses the wrapper's lock, recipes and CLI without binaries."""
+    _, _, contents, archive = recipe_project
+    selected, search_path, decoy_ran = selected_conan_with_path_decoy
+    monkeypatch.setenv("PATH", search_path)
+    lock = (project / "conan.lock").rename(tmp_path / "wrapper.lock")
+    archive = archive.rename(tmp_path / "wrapper.tgz")
+    settings = build.load_settings(
+        project,
+        overrides={
+            "mode": "release",
+            "conan-executable": selected,
+            "lockfile": lock,
+            "recipes": {
+                "location": str(archive),
+                "sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+                "names": ["sdk"],
+                "include-sdist": True,
+            },
+        },
+    )
+    backend = build.Backend(
+        settings=settings if binding == "object" else lambda config: settings
+    )
+    output = tmp_path / "sdist"
+    name = backend.build_sdist(output)
+    with tarfile.open(output / name) as package:
+        assert saved_files(package, "sdk")["e/conanfile.py"] == contents["conanfile.py"]
+    assert not decoy_ran.exists()
+
+
+@pytest.mark.req("SP-ASHIBA-009")
+@pytest.mark.req("SP-ASHIBA-014")
+def test_sdist_rejects_conflicting_mode_values_before_starting_conan(
+    project, recipe_project, tmp_path, monkeypatch
+):
+    """The sdist path validates the selected mode as a single choice."""
+    monkeypatch.delenv("ASHIBA_MODE", raising=False)
+    monkeypatch.setenv("CONAN_HOME", str(tmp_path / "mode-home"))
+    path = project / "pyproject.toml"
+    path.write_text(
+        path.read_text().replace(
+            "[tool.ashiba]\n", '[tool.ashiba]\nmode = ["offline", "release"]\n'
+        )
+    )
+    calls = observe_processes(monkeypatch)
+    with pytest.raises(AshibaError) as caught:
+        build.Backend().build_sdist(tmp_path / "sdist")
+    assert "mode" in caught.value.reason
+    for mode in ("offline", "release", "development"):
+        assert mode in caught.value.next_action
+    assert calls == []
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.parametrize("difference", ["revision", "version", "without-inclusion"])
+def test_sdist_reports_conflicting_references_across_wheel_platforms(
+    project, recipe_project, wheel_platforms, tmp_path, monkeypatch, difference
+):
+    """A platform cannot lock a bundled name to a different reference."""
+    conan, reference, _, _ = recipe_project
+    host, other = wheel_platforms
+    revision = reference.split("#")[1]
+    other_reference = (
+        f"sdk/2.0#{revision}" if difference == "version" else "sdk/1.2.3#" + "0" * 32
+    )
+    (project / "other.lock").write_text(
+        json.dumps({"build_requires": [other_reference + "%100"]})
+    )
+    with (project / "pyproject.toml").open("a") as config:
+        config.write(
+            f"[tool.ashiba.platforms.{host}]\n"
+            f"[tool.ashiba.platforms.{other}]\n"
+            'lockfile = "other.lock"\n'
+        )
+        if difference == "without-inclusion":
+            config.write("recipes = { include-sdist = false }\n")
+    monkeypatch.setenv("CONAN_HOME", conan.environment["CONAN_HOME"])
+    commands = observe_processes(monkeypatch)
+    output = tmp_path / "sdist"
+
+    with pytest.raises(AshibaError) as caught:
+        build.build_sdist(output)
+
+    message = caught.value.reason
+    for part in ("sdk", host, other, reference, other_reference):
+        assert part in message
+    assert "lock" in caught.value.next_action
+    assert "recipes" in caught.value.next_action
+    assert not any(
+        command[1] in ("export", "install", "source") for command in commands
+    )
+    assert not output.exists()
+
+
+@pytest.fixture(scope="session")
+def wheel_recipe_template(tmp_path_factory, recipe_project_template):
+    """Create a recipe with export sources in a second verified local archive."""
+    root = tmp_path_factory.mktemp("wheel-recipe")
+    recipe = root / "recipes" / "accelerator"
+    recipe.mkdir(parents=True)
+    (recipe / "conanfile.py").write_text(
+        "from conan import ConanFile\nclass Accelerator(ConanFile):\n"
+        '    name = "accelerator"\n    exports_sources = "*.cpp"\n'
+    )
+    contents = b"int accelerator() { return 2; }\n"
+    (recipe / "accelerator.cpp").write_bytes(contents)
+    reference = seed_conan(root).export_recipe(recipe, "accelerator/2.0#" + "0" * 32)
+    archive = root / "wheel-recipes.tgz"
+    with tarfile.open(archive, "w:gz") as package:
+        package.add(recipe, arcname="recipes/accelerator")
+        package.add(
+            recipe_project_template[0] / "recipes" / "sdk", arcname="recipes/sdk"
+        )
+    return archive, reference, contents
+
+
+@pytest.mark.req("SP-ASHIBA-009")
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.parametrize("host_row", [False, True], ids=["no-host", "host-cached"])
+def test_offline_sdist_reports_how_to_retry_for_another_platform(
+    project,
+    recipe_project,
+    wheel_platforms,
+    wheel_recipe_template,
+    tmp_path,
+    monkeypatch,
+    host_row,
+):
+    """Retrying the same sdist build prepares a recipe unique to another platform."""
+    host, other = wheel_platforms
+    archive, reference, _ = wheel_recipe_template
+    (project / "other.lock").write_text(json.dumps({"requires": [reference]}))
+    with (project / "pyproject.toml").open("a") as config:
+        if host_row:
+            config.write(f"[tool.ashiba.platforms.{host}]\n")
+        config.write(
+            f"[tool.ashiba.platforms.{other}]\n"
+            'lockfile = "other.lock"\n'
+            f"[tool.ashiba.platforms.{other}.recipes]\n"
+            f"location = {json.dumps(str(archive))}\n"
+            f'sha256 = "{hashlib.sha256(archive.read_bytes()).hexdigest()}"\n'
+            'names = ["accelerator"]\ninclude-sdist = true\n'
+        )
+    monkeypatch.setenv("CONAN_HOME", str(tmp_path / "seed-home"))
+    monkeypatch.setenv("ASHIBA_MODE", "offline")
+    output = tmp_path / "dist"
+    with pytest.raises(AshibaError) as caught:
+        build.build_sdist(output)
+    error = caught.value
+    assert "recipe" in error.operation
+    assert other in error.reason and reference in error.reason
+    assert (
+        "sdist" in error.next_action and "ASHIBA_MODE=development" in error.next_action
+    )
+    assert "ashiba prepare" not in error.next_action
+    assert not output.exists()
+
+    monkeypatch.setenv("ASHIBA_MODE", "development")
+    name = build.build_sdist(output)
+    with tarfile.open(output / name) as package:
+        root = name.removesuffix(".tar.gz")
+        assert f"{root}/ashiba-recipes/accelerator/recipe.tgz" in package.getnames()
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.parametrize("occupied", ["ashiba-recipes", "ashiba-recipes/sdk"])
+def test_sdist_replaces_a_file_in_the_way_of_a_recipe_directory(
+    project, recipe_project, tmp_path, monkeypatch, occupied
+):
+    """A file at the recipe directory or its parent cannot obstruct extraction."""
+    _, _, contents, _ = recipe_project
+    path = project / occupied
+    path.parent.mkdir(exist_ok=True)
+    path.write_text("old file")
+    monkeypatch.setenv("CONAN_HOME", str(tmp_path / "seed-home"))
+    output = tmp_path / "dist"
+    name = build.build_sdist(output)
+    with tarfile.open(output / name) as package:
+        package.extractall(tmp_path / "extracted", filter="data")
+    root = tmp_path / "extracted" / name.removesuffix(".tar.gz")
+    recipe = root / "ashiba-recipes" / "sdk" / "recipe.tgz"
+    assert recipe.is_file()
+    with tarfile.open(output / name) as package:
+        assert saved_files(package, "sdk")["e/conanfile.py"] == contents["conanfile.py"]
+
+
+@pytest.mark.req("SP-ASHIBA-008")
+@pytest.mark.req("SP-ASHIBA-018")
+def test_sdist_reuses_a_single_archive_for_distinct_wheel_locks(
+    project,
+    recipe_project_template,
+    wheel_recipe_template,
+    wheel_platforms,
+    tmp_path,
+    monkeypatch,
+):
+    """Both platforms share one verified archive even when neither recipe is cached."""
+    host, other = wheel_platforms
+    third = ({"linux-x86_64", "windows-x86_64", "macos-aarch64"} - {host, other}).pop()
+    archive, other_reference, _ = wheel_recipe_template
+    _, reference, _ = recipe_project_template
+    (project / "conanfile.py").write_text("# consumer\n")
+    (project / "profile").write_text("[settings]\n")
+    (project / "conan.lock").write_text(json.dumps({"requires": [reference]}))
+    (project / "other.lock").write_text(json.dumps({"requires": [other_reference]}))
+    archive_setting = (
+        f"location = {json.dumps(str(archive))}, "
+        f'sha256 = "{hashlib.sha256(archive.read_bytes()).hexdigest()}", '
+        "include-sdist = true"
+    )
+    with (project / "pyproject.toml").open("a") as config:
+        config.write(
+            f"[tool.ashiba.platforms.{host}]\n"
+            f'recipes = {{ {archive_setting}, names = ["sdk"] }}\n'
+            f"[tool.ashiba.platforms.{other}]\n"
+            'lockfile = "other.lock"\n'
+            f'recipes = {{ {archive_setting}, names = ["accelerator"] }}\n'
+            f"[tool.ashiba.platforms.{third}]\n"
+        )
+    monkeypatch.setenv("CONAN_HOME", str(tmp_path / "build-home"))
+    opened = []
+    open_archive = tarfile.open
+
+    def observe_archive(name=None, *args, **kwargs):
+        if name is not None and Path(name) == archive:
+            opened.append(archive)
+        return open_archive(name, *args, **kwargs)
+
+    monkeypatch.setattr(tarfile, "open", observe_archive)
+    output = tmp_path / "sdist"
+    name = build.build_sdist(output)
+    with tarfile.open(output / name) as package:
+        root = name.removesuffix(".tar.gz")
+        for recipe in ("sdk", "accelerator"):
+            assert (
+                package.getnames().count(f"{root}/ashiba-recipes/{recipe}/recipe.tgz")
+                == 1
+            )
+    assert opened == [archive]
+
+
+@pytest.mark.req("SP-ASHIBA-008")
+@pytest.mark.req("SP-ASHIBA-009")
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-034")
+@pytest.mark.req("SP-ASHIBA-053")
+@pytest.mark.req("SP-ASHIBA-054")
+@pytest.mark.req("SP-ASHIBA-063")
+@pytest.mark.req("SP-ASHIBA-017")
+@pytest.mark.parametrize(
+    ("mode", "binding"),
+    [
+        ("development", "default"),
+        ("offline", "default"),
+        ("development", "object"),
+        ("development", "callable"),
+    ],
+)
+def test_sdist_bundles_each_wheel_platform_and_rebuilds_without_original_archives(
+    project,
+    recipe_project,
+    wheel_platforms,
+    wheel_recipe_template,
+    tmp_path,
+    monkeypatch,
+    mode,
+    binding,
+):
+    """A shared recipe and a platform-specific one survive creation and rebuild."""
+    _, shared_reference, _, shared_archive = recipe_project
+    host, other = wheel_platforms
+    archive_template, other_reference, source = wheel_recipe_template
+    external = tmp_path / "inputs"
+    external.mkdir()
+    other_archive = external / archive_template.name
+    shutil.copyfile(archive_template, other_archive)
+    (external / "other.lock").write_text(
+        json.dumps({"requires": [shared_reference + "%100", other_reference]})
+    )
+    (external / "other.json").write_text(
+        json.dumps(
+            {
+                "location": other_archive.name,
+                "sha256": hashlib.sha256(other_archive.read_bytes()).hexdigest(),
+                "names": ["accelerator", "sdk"],
+                "include-sdist": True,
+            }
+        )
+    )
+    bundled_inputs = project / "inputs"
+    bundled_inputs.mkdir()
+    for name in ("other.lock", "other.json"):
+        shutil.copyfile(external / name, bundled_inputs / name)
+    config = project / "pyproject.toml"
+    config.write_text(
+        config.read_text().replace(
+            '"profile", "_build/backend.py"',
+            '"profile", "_build/backend.py", "inputs/other.lock", "inputs/other.json"',
+        )
+        + f"[tool.ashiba.platforms.{host}]\n"
+        + f"[tool.ashiba.platforms.{other}]\n"
+        + 'lockfile = "../inputs/other.lock"\nrecipes = "../inputs/other.json"\n'
+        + 'host-profile = "./absent-profile"\nbaseline = "./absent-baseline.json"\n'
+        + 'binaries = "./absent-binaries.json"\n'
+    )
+    if binding != "default":
+        # Wrappers load a complete Settings object for the row containing both recipes.
+        config.write_text(
+            config.read_text().split('host-profile = "./absent-profile"')[0]
+        )
+
+    def build_archive(output):
+        if binding == "default":
+            return build.build_sdist(output)
+        settings = load_wheel_platform(Path.cwd(), other, monkeypatch)
+        return build.Backend(
+            settings=settings if binding == "object" else lambda _: settings
+        ).build_sdist(output)
+
+    home = tmp_path / "build-home"
+    monkeypatch.setenv("CONAN_HOME", str(home))
+    export_homes = []
+    restore_homes = []
+    commands = observe_processes(
+        monkeypatch, export_homes=export_homes, restore_homes=restore_homes
+    )
+    output = tmp_path / "sdist"
+
+    name = build_archive(output)
+
+    root = name.removesuffix(".tar.gz")
+    with tarfile.open(output / name) as archive:
+        assert "e/conanfile.py" in saved_files(archive, "sdk")
+        assert saved_files(archive, "accelerator")["es/accelerator.cpp"] == source
+        exports = {
+            m.name for m in archive if m.isfile() and "/ashiba-recipes/" in m.name
+        }
+        archive.extractall(tmp_path / "unpacked", filter="data")
+    assert export_homes == [home, home]
+    built_cache = checked_conan("2.34.0", tmp_path / "inspect")
+    original_trees = {
+        ref: recipe_trees(built_cache, ref)
+        for ref in (shared_reference, other_reference)
+    }
+    assert len(set(restore_homes)) == len(restore_homes) == 2
+    assert home not in restore_homes
+    assert all(not path.exists() for path in restore_homes)
+    assert (
+        sum(c[1:3] == ["cache", "save"] and "--no-source" in c for c in commands) == 2
+    )
+    shared_archive.unlink()
+    other_archive.unlink()
+    unpacked = tmp_path / "unpacked" / root
+
+    monkeypatch.chdir(unpacked)
+    recipes = unpacked / "ashiba-recipes"
+    if mode == "offline":
+        # The cache contains both locked revisions. Neither these stale exports
+        # nor an extra file matching exports_sources belongs in the new sdist.
+        (recipes / "sdk" / "conanfile.py").write_text("# stale recipe\n")
+        (recipes / "accelerator" / "extra.cpp").write_text("// stale source\n")
+    else:
+        home = tmp_path / "rebuild-home"
+        monkeypatch.setenv("CONAN_HOME", str(home))
+    (recipes / "inputs").mkdir()
+    (unpacked / "conan.lock").rename(recipes / "inputs" / "conan.lock")
+    (recipes / "sdk-extra").mkdir()
+    (recipes / "sdk-extra" / "keep.txt").write_text("keep")
+    config = unpacked / "pyproject.toml"
+    config.write_text(
+        config.read_text().replace(
+            'lockfile = "conan.lock"', 'lockfile = "ashiba-recipes/inputs/conan.lock"'
+        )
+        # The delegate adds this path a second time, with different data.
+        + "\n[tool.scikit-build.sdist.force-include]\n"
+        + '"tiny.cpp" = "ashiba-recipes/accelerator/accelerator.cpp"\n'
+    )
+    output = tmp_path / "rebuilt"
+    export_homes.clear()
+    restore_homes.clear()
+    with monkeypatch.context() as rebuild:
+        rebuild.setenv("ASHIBA_MODE", mode)
+        name = build_archive(output)
+    assert export_homes == []
+    assert restore_homes.count(home) == (0 if mode == "offline" else 2)
+    checks = [path for path in restore_homes if path != home]
+    assert len(checks) == len(set(checks)) == (2 if mode == "offline" else 4)
+    assert all(not path.exists() for path in checks)
+    with tarfile.open(output / name) as archive:
+        names = archive.getnames()
+        assert all(names.count(path) == 1 for path in exports)
+        assert f"{root}/ashiba-recipes/accelerator/extra.cpp" not in names
+        assert saved_files(archive, "accelerator")["es/accelerator.cpp"] == source
+        archive.extractall(tmp_path / "fresh", filter="data")
+    unpacked = tmp_path / "fresh" / root
+    monkeypatch.chdir(unpacked)
+    assert (unpacked / "ashiba-recipes/sdk-extra/keep.txt").read_text() == "keep"
+
+    # Supply the missing wheel inputs only after testing both sdist hooks.
+    (unpacked / "absent-profile").touch()
+    (unpacked / "absent-baseline.json").touch()
+    (unpacked / "absent-binaries.json").write_text(
+        json.dumps(
+            {
+                "repository": "example/deps",
+                "catalog-tag": "v1",
+                "tool-commit": "abc",
+                "catalog-sha256": "b" * 64,
+            }
+        )
+    )
+    for target, expected in (
+        (host, {shared_reference}),
+        (other, {shared_reference, other_reference}),
+    ):
+        result = build.prepare(
+            replace(
+                load_wheel_platform(unpacked, target, monkeypatch),
+                stage="recipes",
+                output=tmp_path / f"{target}-output",
+                conan_home=tmp_path / f"{target}-home",
+                package_storage=tmp_path / f"{target}-packages",
+            )
+        )
+        assert set(result.recipe_references) == expected
+        fresh = checked_conan("2.34.0", result.output, environ=result.environment)
+        for ref in expected:
+            assert recipe_trees(fresh, ref) == original_trees[ref]
+        if target == other:
+            assert (
+                result.recipe_folders["accelerator"] / "accelerator.cpp"
+            ).read_bytes() == source
+    assert not any(
+        command[1] in ("install", "source") or Path(command[0]).stem == "gh"
+        for command in commands
+    )
+
+    assert export_homes == []
+    (unpacked / "inputs" / "other.json").unlink()
+    with pytest.raises(AshibaError) as caught:
+        build.build_sdist(tmp_path / "missing-declaration-sdist")
+    assert other in caught.value.reason
+    assert str(unpacked / "inputs" / "other.json") in caught.value.reason
+    assert "include" in caught.value.next_action and "sdist" in caught.value.next_action
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.parametrize("target", ["extra.txt", "conanfile.py"])
+def test_sdist_preserves_lock_linked_to_a_replaced_recipe(
+    project, recipe_project, tmp_path, monkeypatch, target
+):
+    """A lock sharing an inode with an old recipe keeps the original lock bytes."""
+    _, _, contents, _ = recipe_project
+    monkeypatch.setenv("CONAN_HOME", str(tmp_path / "seed-home"))
+    monkeypatch.setenv("ASHIBA_MODE", "offline")
+    lock = project / "conan.lock"
+    old = project / "ashiba-recipes" / "sdk"
+    old.mkdir(parents=True)
+    (old / target).hardlink_to(lock)
+    (project / "unchanged.cpp").hardlink_to(project / "tiny.cpp")
+    config = {"sdist.resolve-symlinks": "none"}
+    raw = tmp_path / "raw"
+    name = delegate.build_sdist(str(raw), config)
+    root = name.removesuffix(".tar.gz")
+    with tarfile.open(raw / name) as archive:
+        link = archive.getmember(f"{root}/conan.lock")
+        assert link.islnk() and link.linkname == f"{root}/ashiba-recipes/sdk/{target}"
+    output = tmp_path / "dist"
+    name = build.build_sdist(output, config)
+    with tarfile.open(output / name) as archive:
+        archive.extractall(tmp_path / "unpacked", filter="data")
+        assert archive.getmember(f"{root}/conan.lock").isfile()
+        link = archive.getmember(f"{root}/unchanged.cpp")
+        assert link.islnk() and link.linkname == f"{root}/tiny.cpp"
+    unpacked = tmp_path / "unpacked" / root
+    assert (unpacked / "conan.lock").read_bytes() == lock.read_bytes()
+    recipe = unpacked / "ashiba-recipes" / "sdk"
+    with tarfile.open(output / name) as archive:
+        assert saved_files(archive, "sdk")["e/conanfile.py"] == contents["conanfile.py"]
+    assert not (recipe / "extra.txt").exists()
+
+
+@pytest.mark.req("SP-ASHIBA-009")
+@pytest.mark.req("SP-ASHIBA-063")
+def test_sdist_verifies_offline_in_an_empty_home_despite_conanrc(
+    project, recipe_project, tmp_path, monkeypatch
+):
+    """The restore for verification uses its own cache despite both .conanrc files."""
+    conan, reference, _, _ = recipe_project
+    selected = Path(conan.environment["CONAN_HOME"])
+    monkeypatch.setenv("CONAN_HOME", str(selected))
+    monkeypatch.setenv("ASHIBA_MODE", "offline")
+    monkeypatch.setenv("CONAN_LOGIN_USERNAME_SAMPLE", "fixture")
+    monkeypatch.setenv("CONAN_PASSWORD_SAMPLE", "fixture")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    (project / ".conanrc").write_text("conan_home=../seed-home\n")
+    (tmp_path / ".conanrc").write_text("conan_home=./ancestor-home\n")
+    run = subprocess.run
+    verified = []
+
+    def observe(command, **kwargs):
+        assert command[1] not in ("remote", "source", "install", "auth")
+        assert command[1] != "export"
+        if command[1:3] != ["cache", "restore"]:
+            return run(command, **kwargs)
+        env = kwargs["env"]
+        assert "CONAN_LOGIN_USERNAME_SAMPLE" not in env
+        assert "CONAN_PASSWORD_SAMPLE" not in env
+        home = Path(env["CONAN_HOME"])
+        assert home != selected and not list(home.iterdir())
+        result = run(command, **kwargs)
+        # Query the real CLI with the restore's environment and working directory.
+        path = run([command[0], "cache", "path", reference], **kwargs)
+        assert path.returncode == 0
+        assert Path(path.stdout.strip()).resolve().is_relative_to(home.resolve())
+        verified.append(home)
+        return result
+
+    monkeypatch.setattr(subprocess, "run", observe)
+    build.build_sdist(tmp_path / "dist")
+    assert len(verified) == 1 and not verified[0].exists()
+    assert not (tmp_path / "ancestor-home").exists()
+    assert (conan.recipe_folder(reference) / "conanmanifest.txt").is_file()
+
+
+def recipe_trees(conan, reference):
+    """Compare both cache trees, ignoring only Conan's generated export manifest."""
+
+    def files(folder):
+        return {
+            p.relative_to(folder).as_posix(): p.read_bytes()
+            for p in folder.rglob("*")
+            if p.is_file()
+        }
+
+    exported = files(conan.recipe_folder(reference))
+    del exported["conanmanifest.txt"]
+    sources = conan.recipe_source_folder(reference)
+    return exported, files(sources) if sources else {}
+
+
+def load_wheel_platform(project, target, monkeypatch):
+    system, machine = {
+        "linux-x86_64": ("linux", "x86_64"),
+        "windows-x86_64": ("win32", "AMD64"),
+        "macos-aarch64": ("darwin", "arm64"),
+    }[target]
+    with monkeypatch.context() as context:
+        context.setattr(sys, "platform", system)
+        context.setattr(platform, "machine", lambda: machine)
+        return build.load_settings(project)
+
+
+@pytest.fixture(scope="session", params=["move", "copy2"])
+def source_transfer_template(tmp_path_factory, request):
+    """Keep the inputs for the archive and local index intact across exports."""
+    root = tmp_path_factory.mktemp("source-transfer")
+    recipe = root / "recipes" / "example"
+    recipe.mkdir(parents=True)
+    (recipe / "conanfile.py").write_text(
+        "import shutil\nfrom pathlib import Path\nfrom conan import ConanFile\n"
+        'class Example(ConanFile):\n    name = "example"\n'
+        "    def export_sources(self):\n"
+        '        for path in Path(self.recipe_folder).glob("*.cpp"):\n'
+        f"            shutil.{request.param}(path, self.export_sources_folder)\n"
+    )
+    (recipe / "sample.cpp").write_bytes(b"int answer = 42;\n")
+    archive = root / "example.tgz"
+    with tarfile.open(archive, "w:gz") as package:
+        package.add(recipe, arcname="recipes/example")
+    conan = seed_conan(root)
+    seed = shutil.copytree(recipe, root / "seed")
+    locked = conan.export_recipe(seed, "example/1.0#" + "0" * 32)
+    return archive, locked, recipe_trees(conan, locked)
+
+
+def configure_example_sdist(project, recipe, tmp_path, monkeypatch, target, mode):
+    """Give one wheel platform a private archive and, when offline, a seeded cache."""
+    template, locked, _ = recipe
+    archive = tmp_path / template.name
+    shutil.copyfile(template, archive)
+    home = tmp_path / "build-home"
+    if mode == "offline":
+        shutil.copytree(template.parent / "seed-home", home)
+    monkeypatch.setenv("CONAN_HOME", str(home))
+    monkeypatch.setenv("ASHIBA_MODE", mode)
+    (project / "profile").touch()
+    (project / "conanfile.py").touch()
+    (project / "conan.lock").write_text(json.dumps({"requires": [locked]}))
+    with (project / "pyproject.toml").open("a") as config:
+        config.write(
+            f"[tool.ashiba.platforms.{target}.recipes]\n"
+            f"location = {json.dumps(str(archive))}\n"
+            f'sha256 = "{hashlib.sha256(archive.read_bytes()).hexdigest()}"\n'
+            'names = ["example"]\ninclude-sdist = true\n'
+        )
+    return archive
+
+
+def unpack_transfer_sdist(
+    project, recipe, tmp_path, monkeypatch, target, mode="development"
+):
+    """Build a complete sdist and remove the recipe archive before using it."""
+    archive = configure_example_sdist(
+        project, recipe, tmp_path, monkeypatch, target, mode
+    )
+    name = build.build_sdist(tmp_path / "dist")
+    archive.unlink()
+    with tarfile.open(tmp_path / "dist" / name) as package:
+        package.extractall(tmp_path / "extracted", filter="data")
+    unpacked = tmp_path / "extracted" / name.removesuffix(".tar.gz")
+    assert list(bundled_example(unpacked)) == ["recipe.tgz"]
+    monkeypatch.chdir(unpacked)
+    return unpacked
+
+
+def bundled_example(unpacked):
+    folder = unpacked / "ashiba-recipes" / "example"
+    return {
+        p.relative_to(folder).as_posix(): p.read_bytes()
+        for p in folder.rglob("*")
+        if p.is_file()
+    }
+
+
+def assert_transfer_in_fresh_cache(
+    unpacked, target, template, tmp_path, monkeypatch, filename="sample.cpp"
+):
+    _, locked, trees = template
+    before = bundled_example(unpacked)
+    result = build.prepare(
+        replace(
+            load_wheel_platform(unpacked, target, monkeypatch),
+            mode="development",
+            stage="recipes",
+            output=tmp_path / "output",
+            conan_home=tmp_path / "read-home",
+            package_storage=tmp_path / "read-packages",
+        )
+    )
+    assert result.recipe_references == (locked,)
+    if filename is not None:
+        restored = result.recipe_folders["example"] / filename
+        assert restored.read_bytes() == trees[1][filename]
+    fresh = checked_conan("2.34.0", result.output, environ=result.environment)
+    assert recipe_trees(fresh, locked) == trees
+    assert bundled_example(unpacked) == before
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-034")
+@pytest.mark.req("SP-ASHIBA-063")
+@pytest.mark.parametrize(
+    ("target", "mode"),
+    [
+        ("linux-x86_64", "development"),
+        ("linux-x86_64", "offline"),
+        ("macos-aarch64", "development"),
+    ],
+)
+def test_sdist_preserves_sources_moved_during_verification(
+    project, source_transfer_template, tmp_path, monkeypatch, target, mode
+):
+    """Verification and direct recipe preparation both preserve the bundled files."""
+    unpacked = unpack_transfer_sdist(
+        project, source_transfer_template, tmp_path, monkeypatch, target, mode
+    )
+    assert_transfer_in_fresh_cache(
+        unpacked, target, source_transfer_template, tmp_path, monkeypatch
+    )
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-034")
+@pytest.mark.parametrize("target", ["linux-x86_64", "macos-aarch64"])
+def test_rebuilding_sdist_with_complete_cache_preserves_bundled_sources(
+    project, source_transfer_template, tmp_path, monkeypatch, target
+):
+    """Rebuilding with the original complete cache leaves the input recipe intact."""
+    unpacked = unpack_transfer_sdist(
+        project, source_transfer_template, tmp_path, monkeypatch, target
+    )
+    before = bundled_example(unpacked)
+    output = tmp_path / "rebuilt"
+    name = build.build_sdist(output)
+    assert bundled_example(unpacked) == before
+    with tarfile.open(output / name) as package:
+        assert (
+            saved_files(package, "example")["es/sample.cpp"]
+            == source_transfer_template[2][1]["sample.cpp"]
+        )
+
+
+@pytest.mark.req("SP-ASHIBA-008")
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-054")
+@pytest.mark.req("SP-ASHIBA-063")
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        'exports = "payload/*"',
+        'exports_sources = "payload/*"',
+        'exports_sources = "*.txt"',
+        'exports = exports_sources = "payload/*"',
+    ],
+    ids=["exports", "sources", "text-glob", "shared-paths"],
+)
+def test_sdist_round_trip_preserves_both_trees_for_another_platform(
+    project, tmp_path, monkeypatch, wheel_platforms, declaration
+):
+    """New and rebuilt sdists restore the original export and export sources."""
+    _, target = wheel_platforms
+    recipe = tmp_path / "recipes" / "sample"
+    (recipe / "payload").mkdir(parents=True)
+    (recipe / "conanfile.py").write_text(
+        "from conan import ConanFile\nclass Sample(ConanFile):\n"
+        f'    name = "sample"\n    {declaration}\n'
+    )
+    (recipe / "data.txt").write_text("sample\n")
+    (recipe / "payload" / "conanmanifest.txt").write_text("recipe data\n")
+    (recipe / "ignored.dat").write_text("not exported\n")
+    original = seed_conan(tmp_path)
+    ref = original.export_recipe(recipe, "sample/1.0@team/stable#" + "0" * 32)
+    expected = recipe_trees(original, ref)
+    source = tmp_path / "sample.tgz"
+    with tarfile.open(source, "w:gz") as archive:
+        archive.add(recipe, arcname="recipes/sample")
+    (project / "profile").write_text("[settings]\n")
+    (project / "conanfile.py").touch()
+    lock = json.dumps({"requires": [ref]}).encode()
+    (project / "conan.lock").write_bytes(lock)
+    with (project / "pyproject.toml").open("a") as config:
+        config.write(
+            f"[tool.ashiba.platforms.{target}.recipes]\n"
+            f"location = {json.dumps(str(source))}\n"
+            f'sha256 = "{hashlib.sha256(source.read_bytes()).hexdigest()}"\n'
+            'names = ["sample"]\ninclude-sdist = true\n'
+        )
+    commands = observe_processes(monkeypatch)
+    for step in ("new", "rebuilt"):
+        dest = tmp_path / step
+        monkeypatch.setenv("CONAN_HOME", str(dest / "build-home"))
+        name = build.build_sdist(dest / "dist")
+        if step == "new":
+            source.unlink()
+        root = name.removesuffix(".tar.gz")
+        with tarfile.open(dest / "dist" / name) as archive:
+            actual = saved_files(archive, "sample")
+            assert actual.pop("e/conanmanifest.txt")
+            assert actual == {
+                f"{key}/{path}": data
+                for key, tree in zip(("e", "es"), expected, strict=True)
+                for path, data in tree.items()
+            }
+            archive.extractall(dest / "extracted", filter="data")
+        unpacked = dest / "extracted" / root
+        monkeypatch.chdir(unpacked)
+        assert (unpacked / "conan.lock").read_bytes() == lock
+        result = build.prepare(
+            replace(
+                load_wheel_platform(unpacked, target, monkeypatch),
+                stage="recipes",
+                output=dest / "output",
+                conan_home=dest / "read-home",
+                package_storage=dest / "packages",
+            )
+        )
+        assert result.recipe_references == (ref,)
+        fresh = checked_conan("2.34.0", result.output, environ=result.environment)
+        assert recipe_trees(fresh, ref) == expected
+    assert sum(c[1] == "export" for c in commands) == 1
+    assert not any(c[1] in ("source", "remote", "auth", "install") for c in commands)
+
+
+def cache_without_sources(root, run_conan, template, filename):
+    """Create a real lock from a local index before Conan downloads the sources."""
+    archive, ref, _ = template
+    requirement = ref.split("#")[0]
+    name, version = requirement.split("/")
+    index = root / "index"
+    recipe = index / "recipes" / name / "all"
+    shutil.copytree(archive.parent / "recipes" / name, recipe)
+    (recipe.parent / "config.yml").write_text(
+        f'versions:\n  "{version}":\n    folder: all\n'
+    )
+    profile = root / "profile"
+    profile.write_text("[settings]\n")
+    lock = root / "conan.lock"
+    conan = seed_conan(root)
+    for args in (
+        ["remote", "add", "sample", str(index), "--type=local-recipes-index"],
+        [
+            "lock",
+            "create",
+            f"--requires={requirement}",
+            "-r=sample",
+            "-pr:h",
+            str(profile),
+            "-pr:b",
+            str(profile),
+            "--lockfile-out",
+            str(lock),
+        ],
+    ):
+        run_conan(
+            [conan.executable, *args],
+            env=conan.environment,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    assert json.loads(lock.read_text())["requires"][0].split("%")[0] == ref
+    assert conan.recipe_source_folder(ref) is None
+    export = conan.recipe_folder(ref)
+    assert f"export_source/{filename}" in (export / "conanmanifest.txt").read_text()
+    return root / "seed-home", lock
+
+
+@pytest.fixture(scope="session")
+def partial_recipe_template(tmp_path_factory, run_conan, wheel_recipe_template):
+    root = tmp_path_factory.mktemp("partial-recipe")
+    return cache_without_sources(
+        root, run_conan, wheel_recipe_template, "accelerator.cpp"
+    )
+
+
+@pytest.fixture(scope="session")
+def partial_transfer_template(tmp_path_factory, run_conan, source_transfer_template):
+    root = tmp_path_factory.mktemp("partial-transfer")
+    return cache_without_sources(
+        root, run_conan, source_transfer_template, "sample.cpp"
+    )
+
+
+def assert_sdist_mismatch(error, platform_name, locked, actual):
+    assert "recipe" in error.operation
+    for value in (platform_name, locked, actual):
+        assert value in error.reason
+    for instruction in (
+        "ASHIBA_MODE=development",
+        "ASHIBA_CONAN_HOME",
+        "ASHIBA_PACKAGE_STORAGE",
+        "empty",
+        "wrapper",
+        "sdist",
+        "recipe",
+    ):
+        assert instruction in error.next_action
+
+
+def copy_recipe(root, *, delay, overwrite=False):
+    """Lock the header left by two Conan copies to the same destination."""
+    folder = root / "recipes" / "example"
+    for index, subdir in enumerate(("base", "variant")):
+        header = folder / subdir / "config.h"
+        header.parent.mkdir(parents=True)
+        header.write_bytes(f"#define CAP {index}\n".encode())
+        os.utime(header, (1700000000 + delay * index,) * 2)
+    recipe = folder / "conanfile.py"
+    recipe.write_text(
+        "import os\nfrom conan import ConanFile\nfrom conan.tools.files import copy\n"
+        'class Example(ConanFile):\n    name = "example"\n'
+        '    exports = "base/*.h", "variant/*.h"\n'
+        "    def export_sources(self):\n"
+        '        for subdir in ("base", "variant"):\n'
+        '            copy(self, "*.h", src=os.path.join(self.recipe_folder, subdir),\n'
+        "                 dst=self.export_sources_folder, keep_path=False"
+        + (", overwrite_equal=True" if overwrite else "")
+        + ")\n"
+    )
+    os.utime(recipe, (1700000000,) * 2)
+    archive = root / "example.tgz"
+    with tarfile.open(archive, "w:gz") as package:
+        package.add(folder, arcname="recipes/example")
+    conan = seed_conan(root)
+    locked = conan.export_recipe(folder, "example/1.0#" + "0" * 32)
+    trees = recipe_trees(conan, locked)
+    expected = "variant" if delay or overwrite else "base"
+    assert trees[1]["config.h"] == trees[0][f"{expected}/config.h"]
+    return archive, locked, trees
+
+
+@pytest.fixture(scope="session")
+def equal_time_recipe(tmp_path_factory):
+    return copy_recipe(tmp_path_factory.mktemp("equal-times"), delay=0)
+
+
+@pytest.fixture(scope="session")
+def distinct_time_recipe(tmp_path_factory):
+    return copy_recipe(tmp_path_factory.mktemp("distinct-times"), delay=60)
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-063")
+@pytest.mark.parametrize(
+    ("target", "mode"), [("linux-x86_64", "development"), ("macos-aarch64", "offline")]
+)
+def test_sdist_keeps_the_header_selected_by_original_timestamps(
+    project,
+    distinct_time_recipe,
+    tmp_path,
+    monkeypatch,
+    target,
+    mode,
+):
+    """The locked variant header survives archiving regardless of extraction times."""
+    unpacked = unpack_transfer_sdist(
+        project, distinct_time_recipe, tmp_path, monkeypatch, target, mode
+    )
+    assert_transfer_in_fresh_cache(
+        unpacked, target, distinct_time_recipe, tmp_path, monkeypatch, "config.h"
+    )
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-063")
+def test_sdist_restores_the_header_when_conan_overwrites_equal_files(
+    project, tmp_path, monkeypatch
+):
+    """An explicit overwrite restores the variant header without the archive."""
+    template = copy_recipe(tmp_path / "original", delay=60, overwrite=True)
+    target = "linux-x86_64"
+    unpacked = unpack_transfer_sdist(project, template, tmp_path, monkeypatch, target)
+    assert_transfer_in_fresh_cache(
+        unpacked, target, template, tmp_path, monkeypatch, "config.h"
+    )
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-034")
+def test_checkout_times_still_select_the_variant_header(
+    project, distinct_time_recipe, tmp_path, monkeypatch
+):
+    """Preparing from a checkout keeps the time difference used to lock the recipe."""
+    target = "linux-x86_64"
+    archive = configure_example_sdist(
+        project, distinct_time_recipe, tmp_path, monkeypatch, target, "development"
+    )
+    shutil.copytree(
+        distinct_time_recipe[0].parent / "recipes", project / "ashiba-recipes"
+    )
+    archive.unlink()
+    assert_transfer_in_fresh_cache(
+        project, target, distinct_time_recipe, tmp_path, monkeypatch, "config.h"
+    )
+
+
+def recipe_snapshot(folder):
+    """Record the contents, permissions and timestamps of the extracted inputs."""
+    return {
+        p: (p.read_bytes(), p.stat().st_mode, p.stat().st_mtime_ns)
+        for p in folder.rglob("*")
+        if p.is_file()
+    }
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-034")
+@pytest.mark.parametrize("operation", ["prepare", "rebuild"])
+def test_extraction_times_do_not_change_the_locked_header(
+    project, equal_time_recipe, tmp_path, monkeypatch, operation
+):
+    """Different extraction times preserve the lock, both trees and input times."""
+    target = "linux-x86_64"
+    unpacked = unpack_transfer_sdist(
+        project, equal_time_recipe, tmp_path, monkeypatch, target
+    )
+    folder = unpacked / "ashiba-recipes" / "example"
+    os.utime(folder / "recipe.tgz", (1700000060,) * 2)
+    before = recipe_snapshot(folder)
+    if operation == "rebuild":
+        monkeypatch.setenv("CONAN_HOME", str(tmp_path / "rebuild-home"))
+        monkeypatch.setenv("ASHIBA_PACKAGE_STORAGE", str(tmp_path / "rebuild-packages"))
+        name = build.build_sdist(tmp_path / "rebuilt")
+        with tarfile.open(tmp_path / "rebuilt" / name) as archive:
+            archive.extractall(tmp_path / "second", filter="data")
+        unpacked = tmp_path / "second" / name.removesuffix(".tar.gz")
+        monkeypatch.chdir(unpacked)
+    assert_transfer_in_fresh_cache(
+        unpacked, target, equal_time_recipe, tmp_path, monkeypatch, "config.h"
+    )
+    assert recipe_snapshot(folder) == before
+
+
+@pytest.fixture(scope="session")
+def permission_recipe(tmp_path_factory):
+    """Lock both exports of a recipe that copies its input only at mode 0600."""
+    root = tmp_path_factory.mktemp("permissions")
+    recipe = root / "recipes" / "example"
+    recipe.mkdir(parents=True)
+    (recipe / "conanfile.py").write_text(
+        "import shutil\nfrom pathlib import Path\nfrom conan import ConanFile\n"
+        'class Example(ConanFile):\n    name = "example"\n'
+        '    exports = "input.txt"\n'
+        "    def export_sources(self):\n"
+        '        item = Path(self.recipe_folder) / "input.txt"\n'
+        "        if item.stat().st_mode & 0o777 == 0o600:\n"
+        "            shutil.copy2(item, self.export_sources_folder)\n"
+    )
+    item = recipe / "input.txt"
+    item.write_text("example\n")
+    item.chmod(0o600)
+    conan = seed_conan(root)
+    ref_0600 = conan.export_recipe(recipe, "example/1.0#" + "0" * 32)
+    item.chmod(0o644)
+    ref_0644 = conan.export_recipe(recipe, ref_0600)
+    assert ref_0600 != ref_0644
+    archive = root / "example.tgz"
+    with tarfile.open(archive, "w:gz") as package:
+        package.add(recipe, arcname="recipes/example")
+    return (archive, ref_0644, recipe_trees(conan, ref_0644)), (
+        archive,
+        ref_0600,
+        recipe_trees(conan, ref_0600),
+    )
+
+
+@pytest.mark.req("SP-ASHIBA-063")
+@pytest.mark.skipif(os.name == "nt", reason="Windows chmod cannot set mode 0600")
+def test_sdist_restores_an_export_source_selected_by_file_permissions(
+    project, permission_recipe, tmp_path, monkeypatch
+):
+    """The export source selected at mode 0600 is already in the saved archive."""
+    _, template = permission_recipe
+    target = "linux-x86_64"
+    unpacked = unpack_transfer_sdist(
+        project, template, tmp_path, monkeypatch, target, "offline"
+    )
+    assert_transfer_in_fresh_cache(
+        unpacked, target, template, tmp_path, monkeypatch, "input.txt"
+    )
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-034")
+@pytest.mark.skipif(os.name == "nt", reason="Windows chmod cannot set mode 0600")
+@pytest.mark.parametrize("target", ["linux-x86_64", "macos-aarch64"])
+@pytest.mark.parametrize("operation", ["prepare", "rebuild"])
+def test_extraction_permissions_preserve_the_locked_recipe(
+    project, permission_recipe, tmp_path, monkeypatch, target, operation
+):
+    """Restrictive extraction preserves the locked export and the input file modes."""
+    template, _ = permission_recipe
+    _, locked, trees = template
+    unpacked = unpack_transfer_sdist(project, template, tmp_path, monkeypatch, target)
+    folder = unpacked / "ashiba-recipes" / "example"
+    item = folder / "recipe.tgz"
+    item.chmod(0o600)
+
+    before = recipe_snapshot(folder)
+    monkeypatch.setenv("CONAN_HOME", str(tmp_path / "fresh-home"))
+    monkeypatch.setenv("ASHIBA_PACKAGE_STORAGE", str(tmp_path / "fresh-packages"))
+    if operation == "prepare":
+        settings = load_wheel_platform(unpacked, target, monkeypatch)
+        result = build.prepare(replace(settings, stage="recipes"))
+        assert result.recipe_references == (locked,)
+    else:
+        name = build.build_sdist(tmp_path / "rebuilt")
+        with tarfile.open(tmp_path / "rebuilt" / name) as archive:
+            assert (
+                saved_files(archive, "example")["e/input.txt"] == trees[0]["input.txt"]
+            )
+    fresh = checked_conan("2.34.0", tmp_path / "check")
+    assert recipe_trees(fresh, locked) == trees
+    assert recipe_snapshot(folder) == before
+
+
+@pytest.mark.req("SP-ASHIBA-063")
+@pytest.mark.parametrize(
+    "defect", ["absolute", "parent", "symlink", "hardlink", "pipe", "missing"]
+)
+def test_sdist_stops_before_restore_for_an_invalid_recipe_member(
+    recipe_project, tmp_path, monkeypatch, defect
+):
+    """The finished archive must contain the requested recipe and unpack safely."""
+    monkeypatch.setenv("CONAN_HOME", str(tmp_path / "seed-home"))
+    monkeypatch.setenv("ASHIBA_MODE", "offline")
+    output = tmp_path / "dist"
+    add = tarfile.TarFile.addfile
+    prefix = "tiny_consumer-1.0/ashiba-recipes/sdk/"
+
+    def write_member(archive, member, fileobj=None):
+        if member.name.startswith(prefix) and defect == "missing":
+            return
+        add(archive, member, fileobj)
+        if member.name != prefix + "recipe.tgz":
+            return
+        extra = tarfile.TarInfo(prefix + "extra")
+        if defect == "absolute":
+            extra.name = "/" + extra.name
+        elif defect == "parent":
+            extra.name = prefix + "../../../../outside"
+        elif defect == "pipe":
+            extra.type = tarfile.FIFOTYPE
+        else:
+            extra.type = tarfile.SYMTYPE if defect == "symlink" else tarfile.LNKTYPE
+            extra.linkname = "../../../../outside"
+        add(archive, extra)
+
+    monkeypatch.setattr(tarfile.TarFile, "addfile", write_member)
+    commands = observe_processes(monkeypatch)
+    with pytest.raises(AshibaError) as caught:
+        build.build_sdist(output)
+    assert "recipe" in caught.value.operation and caught.value.next_action
+    assert not any(c[1:3] == ["cache", "restore"] or c[1] == "export" for c in commands)
+    assert recipe_project[1] in caught.value.reason and "wheel" in caught.value.reason
+    assert not list(output.glob("*"))
+
+
+def layout_recipe_template(root, body):
+    """Seed a lock from the original archive layout, including a shared notice."""
+    recipe = root / "recipes" / "example"
+    recipe.mkdir(parents=True, exist_ok=True)
+    (recipe / "conanfile.py").write_text(
+        "import shutil\nfrom pathlib import Path\nfrom conan import ConanFile\n"
+        "class Example(ConanFile):\n" + body
+    )
+    (recipe / "example.cpp").write_bytes(b"int answer = 42;\n")
+    (root / "NOTICE").write_bytes(b"Example notice\n")
+    archive = root / "example.tgz"
+    with tarfile.open(archive, "w:gz") as package:
+        package.add(recipe, arcname="recipes/example")
+        package.add(root / "NOTICE", arcname="NOTICE")
+    conan = seed_conan(root)
+    locked = conan.export_recipe(recipe, "example/1.0#" + "0" * 32)
+    return archive, locked, recipe_trees(conan, locked)
+
+
+@pytest.fixture(scope="session")
+def export_source_directory(tmp_path_factory):
+    """An ordinary export can use Conan's manifest prefix for export sources."""
+    root = tmp_path_factory.mktemp("export-source")
+    folder = root / "recipes" / "example" / "export_source"
+    folder.mkdir(parents=True)
+    (folder / "notice.txt").write_bytes(b"ordinary export\n")
+    return layout_recipe_template(
+        root, '    name = "example"\n    exports = "export_source/*"\n'
+    )
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-063")
+@pytest.mark.parametrize("retry", [False, True], ids=["cached", "retry"])
+def test_sdist_preserves_an_ordinary_export_source_directory(
+    project, export_source_directory, tmp_path, monkeypatch, wheel_platforms, retry
+):
+    """A cached export and a fresh retry both preserve export_source/ in the sdist."""
+    target, _ = wheel_platforms
+    original = configure_example_sdist(
+        project, export_source_directory, tmp_path, monkeypatch, target, "offline"
+    )
+    _, locked, (export, sources) = export_source_directory
+    assert export["export_source/notice.txt"] == b"ordinary export\n" and not sources
+    output = tmp_path / "dist"
+    if retry:
+        # Without es, Conan rejects the file that is still present in e.
+        conan = checked_conan("2.34.0", tmp_path / "inspect")
+        (conan.recipe_folder(locked).parent / "es").rmdir()
+        with pytest.raises(AshibaError) as caught:
+            build.build_sdist(output)
+        assert_sdist_mismatch(caught.value, target, locked, "check recipe integrity")
+        assert not list(output.glob("*.tar.gz"))
+        monkeypatch.setenv("ASHIBA_CONAN_HOME", str(tmp_path / "new-home"))
+        monkeypatch.setenv("ASHIBA_PACKAGE_STORAGE", str(tmp_path / "new-storage"))
+        monkeypatch.setenv("ASHIBA_MODE", "development")
+    name = build.build_sdist(output)
+    original.unlink()
+    with tarfile.open(output / name) as package:
+        package.extractall(tmp_path / "unpacked", filter="data")
+    unpacked = tmp_path / "unpacked" / name.removesuffix(".tar.gz")
+    assert_transfer_in_fresh_cache(
+        unpacked, target, export_source_directory, tmp_path, monkeypatch, None
+    )
+
+
+def save_recipe_with_cli(project, locked, run_conan):
+    """Supply an unmodified cache archive independently of the sdist writer."""
+    folder = project / "ashiba-recipes" / locked.split("/")[0]
+    folder.mkdir(parents=True)
+    bundle = folder / "recipe.tgz"
+    run_conan(
+        ["conan", "cache", "save", locked, "--no-source", "--file", str(bundle)],
+        env={**os.environ, "TMPDIR": str(project.parent)},
+        capture_output=True,
+        check=True,
+    )
+    (project / "PKG-INFO").touch()
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-033")
+def test_prepare_reads_an_ordinary_export_source_directory_saved_by_conan(
+    project, export_source_directory, tmp_path, monkeypatch, wheel_platforms, run_conan
+):
+    """A CLI archive restores the locked export even when export sources are empty."""
+    target, _ = wheel_platforms
+    original = configure_example_sdist(
+        project, export_source_directory, tmp_path, monkeypatch, target, "offline"
+    )
+    original.unlink()
+    _, locked, _ = export_source_directory
+    save_recipe_with_cli(project, locked, run_conan)
+    settings = build.load_settings(project, overrides={"stage": "recipes"})
+    result = build.prepare(
+        replace(settings, mode="development", conan_home=tmp_path / "reader")
+    )
+    assert result.recipe_references == (locked,)
+    reader = checked_conan("2.34.0", result.output, environ=result.environment)
+    assert result.recipe_folders["example"] == reader.recipe_folder(locked)
+    assert recipe_trees(reader, locked) == export_source_directory[2]
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-063")
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.parametrize("operation", ["create", "read"])
+def test_missing_export_source_prefix_file_stops_bundling_and_cache_repair(
+    project, recipe_project, tmp_path, monkeypatch, run_conan, operation
+):
+    """A missing export_source.txt is never repairable as unfetched sources."""
+    conan, reference, _, _ = recipe_project
+    recipe = tmp_path / "recipes" / "sdk"
+    (recipe / "conanfile.py").write_text(
+        "from conan import ConanFile\nclass SDK(ConanFile):\n"
+        '    name = "sdk"\n    exports = "export_source.txt"\n'
+        + ('    exports_sources = "patches/*"\n' if operation == "read" else "")
+    )
+    (recipe / "export_source.txt").write_bytes(b"ordinary export\n")
+    locked = conan.export_recipe(recipe, reference)
+    (project / "conan.lock").write_text(json.dumps({"requires": [locked]}))
+    export = conan.recipe_folder(locked)
+    monkeypatch.setenv("CONAN_HOME", conan.environment["CONAN_HOME"])
+    if operation == "read":
+        # Even a matching complete bundle must not replace missing ordinary files.
+        save_recipe_with_cli(project, locked, run_conan)
+    (export.parent / "es").rename(tmp_path / "withheld")
+    (export / "export_source.txt").unlink()
+    restores = []
+    calls = observe_processes(monkeypatch, restore_homes=restores)
+    output = tmp_path / "dist"
+    with pytest.raises(AshibaError) as caught:
+        if operation == "create":
+            build.build_sdist(output)
+        else:
+            build.prepare(build.load_settings(project, overrides={"stage": "recipes"}))
+    assert_sdist_mismatch(caught.value, "wheel", locked, "missing recipe export")
+    assert Path(os.environ["CONAN_HOME"]) not in restores
+    assert not any(c[1:3] == ["cache", "save"] and "--file" in c for c in calls)
+    assert not list(output.glob("*.tar.gz"))
+
+
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.req("SP-ASHIBA-063")
+def test_sdist_requires_readable_export_sources_even_for_an_exports_only_recipe(
+    recipe_project, tmp_path, monkeypatch
+):
+    """An unreadable sources directory cannot establish a complete recipe."""
+    conan, locked, _, _ = recipe_project
+    monkeypatch.setenv("CONAN_HOME", conan.environment["CONAN_HOME"])
+    sources = conan.recipe_folder(locked).parent / "es"
+    iterdir = Path.iterdir
+
+    def deny_sources(path):
+        if path == sources:
+            raise PermissionError
+        return iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", deny_sources)
+    output = tmp_path / "dist"
+    with pytest.raises(AshibaError) as caught:
+        build.build_sdist(output)
+    assert_sdist_mismatch(caught.value, "wheel", locked, "cannot read")
+    assert not list(output.glob("*.tar.gz"))
+
+
+@pytest.fixture(scope="session")
+def folder_source_template(tmp_path_factory):
+    """The same file enters export sources only in a folder named example."""
+    root = tmp_path_factory.mktemp("folder-source")
+    return layout_recipe_template(
+        root,
+        '    name = "example"\n    exports = "*.cpp"\n'
+        "    def export_sources(self):\n"
+        "        folder = Path(self.recipe_folder)\n"
+        '        for path in folder.glob(folder.name + ".cpp"):\n'
+        "            shutil.copy2(path, self.export_sources_folder)\n",
+    )
+
+
+@pytest.fixture(scope="session")
+def index_recipe_template(tmp_path_factory, folder_source_template):
+    """Lock the recipe in an index's all/ folder with no matching all.cpp."""
+    archive, named, _ = folder_source_template
+    root = tmp_path_factory.mktemp("index-recipe")
+    recipe = shutil.copytree(
+        archive.parent / "recipes" / "example", root / "recipes" / "example" / "all"
+    )
+    conan = seed_conan(root)
+    locked = conan.export_recipe(recipe, named)
+    trees = recipe_trees(conan, locked)
+    assert locked != named and "example.cpp" in trees[0] and not trees[1]
+    return shutil.copyfile(archive, root / archive.name), locked, trees
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-063")
+@pytest.mark.parametrize("target", ["linux-x86_64", "macos-aarch64"])
+def test_sdist_preserves_the_export_from_the_index_folder(
+    project,
+    index_recipe_template,
+    tmp_path,
+    monkeypatch,
+    target,
+):
+    """The all/ lock retains only the exported file, without a new export source."""
+    unpacked = unpack_transfer_sdist(
+        project, index_recipe_template, tmp_path, monkeypatch, target, "offline"
+    )
+    assert_transfer_in_fresh_cache(
+        unpacked, target, index_recipe_template, tmp_path, monkeypatch, None
+    )
+
+
+@pytest.fixture(scope="session", params=["set_name", "export_sources"])
+def named_recipe_template(tmp_path_factory, folder_source_template, request):
+    if request.param == "export_sources":
+        return folder_source_template
+    return layout_recipe_template(
+        tmp_path_factory.mktemp("folder-name"),
+        '    exports_sources = "*.cpp"\n'
+        "    def set_name(self):\n"
+        "        self.name = Path(self.recipe_folder).name\n",
+    )
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-034")
+@pytest.mark.req("SP-ASHIBA-063")
+@pytest.mark.parametrize(
+    ("target", "mode"), [("linux-x86_64", "development"), ("macos-aarch64", "offline")]
+)
+def test_sdist_restores_a_recipe_that_uses_its_folder_name(
+    project, named_recipe_template, tmp_path, monkeypatch, target, mode
+):
+    """A recipe named for its folder reproduces the lock without the archive."""
+    unpacked = unpack_transfer_sdist(
+        project, named_recipe_template, tmp_path, monkeypatch, target, mode
+    )
+    assert_transfer_in_fresh_cache(
+        unpacked, target, named_recipe_template, tmp_path, monkeypatch, "example.cpp"
+    )
+
+
+@pytest.fixture(scope="session")
+def external_notice_template(tmp_path_factory):
+    return layout_recipe_template(
+        tmp_path_factory.mktemp("external-notice"),
+        '    name = "example"\n'
+        "    def export(self):\n"
+        '        notice = Path(self.recipe_folder).parents[1] / "NOTICE"\n'
+        "        shutil.copy2(notice, self.export_folder)\n",
+    )
+
+
+@pytest.mark.req("SP-ASHIBA-063")
+def test_sdist_keeps_the_project_notice_separate_from_the_export(
+    project, external_notice_template, tmp_path, monkeypatch
+):
+    """The project NOTICE belongs in the sdist but cannot supply a recipe input."""
+    target = "linux-x86_64"
+    configure_example_sdist(
+        project, external_notice_template, tmp_path, monkeypatch, target, "offline"
+    )
+    _, _, (export, _) = external_notice_template
+    (project / "NOTICE").write_bytes(b"project notice")
+    original = delegate.build_sdist
+    delegated = []
+
+    def observe(directory, config):
+        name = original(directory, config)
+        with tarfile.open(Path(directory) / name) as archive:
+            path = name.removesuffix(".tar.gz") + "/NOTICE"
+            delegated.append(archive.extractfile(path).read())
+        return name
+
+    monkeypatch.setattr(delegate, "build_sdist", observe)
+    output = tmp_path / "dist"
+    name = build.build_sdist(output)
+    assert delegated == [b"project notice"]
+    with tarfile.open(output / name) as archive:
+        assert saved_files(archive, "example")["e/NOTICE"] == export["NOTICE"]
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-063")
+@pytest.mark.parametrize(
+    ("target", "mode"), [("linux-x86_64", "development"), ("macos-aarch64", "offline")]
+)
+def test_sdist_restores_the_exported_notice_without_the_original_layout(
+    project, external_notice_template, tmp_path, monkeypatch, target, mode
+):
+    """The reader needs only the saved recipe, including its shared notice."""
+    unpacked = unpack_transfer_sdist(
+        project, external_notice_template, tmp_path, monkeypatch, target, mode
+    )
+    assert_transfer_in_fresh_cache(
+        unpacked, target, external_notice_template, tmp_path, monkeypatch, None
+    )
+
+
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-034")
+@pytest.mark.req("SP-ASHIBA-063")
+@pytest.mark.parametrize("target", ["linux-x86_64", "macos-aarch64"])
+def test_rebuilding_sdist_after_unfetched_sources_uses_the_same_extraction(
+    project,
+    source_transfer_template,
+    partial_transfer_template,
+    tmp_path,
+    monkeypatch,
+    target,
+):
+    """Rebuilding fills missing export sources and keeps the input archive intact."""
+    unpacked = unpack_transfer_sdist(
+        project, source_transfer_template, tmp_path, monkeypatch, target
+    )
+    before = bundled_example(unpacked)
+    _, locked, _ = source_transfer_template
+    template, _ = partial_transfer_template
+    home = shutil.copytree(template, tmp_path / "partial")
+    monkeypatch.setenv("ASHIBA_CONAN_HOME", str(home))
+    output = tmp_path / "rebuilt"
+    restores = []
+    commands = observe_processes(monkeypatch, restore_homes=restores)
+    name = build.build_sdist(output)
+    assert restores.count(home) == 1
+    assert not any(c[1] in ("export", "source") for c in commands)
+    cache = checked_conan(
+        "2.34.0", tmp_path / "inspect", environ={**os.environ, "CONAN_HOME": str(home)}
+    )
+    assert recipe_trees(cache, locked) == source_transfer_template[2]
+    assert bundled_example(unpacked) == before
+    with tarfile.open(output / name) as package:
+        package.extractall(tmp_path / "retry", filter="data")
+    rebuilt = tmp_path / "retry" / name.removesuffix(".tar.gz")
+    monkeypatch.chdir(rebuilt)
+    assert_transfer_in_fresh_cache(
+        rebuilt, target, source_transfer_template, tmp_path, monkeypatch
+    )
+
+
+@pytest.mark.req("SP-ASHIBA-009")
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-063")
+@pytest.mark.parametrize("rebuild", [False, True], ids=["new", "rebuilt"])
+def test_sdist_stops_for_unfetched_sources_and_recovers_with_empty_storage(
+    project,
+    recipe_project,
+    wheel_platforms,
+    wheel_recipe_template,
+    partial_recipe_template,
+    tmp_path,
+    monkeypatch,
+    rebuild,
+):
+    """A cached reference alone cannot supply a recipe with missing export sources."""
+    _, other = wheel_platforms
+    template, lock = partial_recipe_template
+    original, reference, contents = wheel_recipe_template
+    home = tmp_path / "partial"
+    shutil.copytree(template, home)
+    archive = tmp_path / "wheel.tgz"
+    shutil.copyfile(original, archive)
+    shutil.copyfile(lock, project / "conan.lock")
+    config = project / "pyproject.toml"
+    config.write_text(
+        config.read_text().split("[tool.ashiba.recipes]")[0]
+        + f"[tool.ashiba.platforms.{other}.recipes]\n"
+        + f"location = {json.dumps(str(archive))}\n"
+        + f'sha256 = "{hashlib.sha256(archive.read_bytes()).hexdigest()}"\n'
+        + 'names = ["accelerator"]\ninclude-sdist = true\n'
+    )
+    if rebuild:
+        monkeypatch.setenv("CONAN_HOME", str(tmp_path / "initial-home"))
+        name = build.build_sdist(tmp_path / "initial")
+        with tarfile.open(tmp_path / "initial" / name) as package:
+            package.extractall(tmp_path / "unpacked", filter="data")
+        monkeypatch.chdir(tmp_path / "unpacked" / name.removesuffix(".tar.gz"))
+    withheld = archive.rename(tmp_path / "withheld.tgz")
+    monkeypatch.setenv("ASHIBA_CONAN_HOME", str(home))
+    commands = observe_processes(monkeypatch)
+    output = tmp_path / "sdist"
+    modes = ["offline"] if rebuild else ["offline", "development", "release"]
+    for mode in modes:
+        monkeypatch.setenv("ASHIBA_MODE", mode)
+        with pytest.raises(AshibaError) as caught:
+            build.build_sdist(output)
+        assert_sdist_mismatch(caught.value, other, reference, "export sources")
+        assert not list(output.glob("*.tar.gz"))
+    assert not any(c[1] in ("source", "install", "remote", "auth") for c in commands)
+
+    # The extracted sdist already supplies all the files for the retry.
+    if not rebuild:
+        withheld.rename(archive)
+    monkeypatch.setenv("ASHIBA_CONAN_HOME", str(tmp_path / "new-home"))
+    monkeypatch.setenv("ASHIBA_PACKAGE_STORAGE", str(tmp_path / "new-storage"))
+    for mode in ("development", "offline"):
+        monkeypatch.setenv("ASHIBA_MODE", mode)
+        dest = tmp_path / mode
+        name = build.build_sdist(dest)
+        with tarfile.open(dest / name) as package:
+            assert saved_files(package, "accelerator")["es/accelerator.cpp"] == contents
+        if archive.exists():
+            archive.unlink()
+    # The same incomplete home can still supply an exports-only recipe.
+    monkeypatch.chdir(project)
+    monkeypatch.delenv("ASHIBA_PACKAGE_STORAGE")
+    monkeypatch.setenv("ASHIBA_CONAN_HOME", str(home))
+    conan, sdk, _, _ = recipe_project
+    cache = checked_conan(
+        "2.34.0", tmp_path / "inspect", environ={**os.environ, "CONAN_HOME": str(home)}
+    )
+    assert cache.recipe_source_folder(reference) is None
+    assert cache.export_recipe(conan.recipe_folder(sdk), sdk) == sdk
+    assert cache.recipe_source_folder(sdk) is None
+    (project / "conan.lock").write_text(json.dumps({"requires": [sdk]}))
+    config.write_text(config.read_text().replace('["accelerator"]', '["sdk"]'))
+    name = build.build_sdist(output)
+    assert (output / name).is_file()
+
+
+@pytest.fixture(scope="session")
+def shifted_recipe_template(tmp_path_factory, recipe_project_template):
+    """Export both revisions of a recipe that adds src/ to every source path."""
+    template, reference, _ = recipe_project_template
+    root = tmp_path_factory.mktemp("shifted-recipe")
+    recipe = root / "sdk"
+    shutil.copytree(template / "recipes" / "sdk", recipe)
+    with (recipe / "conanfile.py").open("a") as file:
+        file.write(
+            "    def export_sources(self):\n"
+            "        import os\n"
+            "        from conan.tools.files import copy\n"
+            '        copy(self, "*.cpp", src=self.recipe_folder,\n'
+            '             dst=os.path.join(self.export_sources_folder, "src"))\n'
+        )
+    (recipe / "main.cpp").write_bytes(b"int main() {}\n")
+    locked = seed_conan(root).export_recipe(recipe, reference)
+    (recipe / "src").mkdir()
+    (recipe / "main.cpp").rename(recipe / "src" / "main.cpp")
+    comparison = seed_conan(root / "comparison")
+    moved = comparison.export_recipe(recipe, reference)
+    assert moved != locked
+    assert (comparison.recipe_source_folder(moved) / "src/src/main.cpp").is_file()
+    return root / "seed-home", locked, moved
+
+
+@pytest.fixture
+def shifted_recipe(shifted_recipe_template, recipe_project, tmp_path, monkeypatch):
+    template, locked, moved = shifted_recipe_template
+    home = tmp_path / "shifted-home"
+    shutil.copytree(template, home)
+    monkeypatch.setenv("CONAN_HOME", str(home))
+    _, _, _, archive = recipe_project
+    archive.unlink()
+    return locked, moved
+
+
+@pytest.mark.req("SP-ASHIBA-063")
+@pytest.mark.parametrize("mode", ["offline", "development"])
+def test_sdist_restores_the_locked_source_subdirectory(
+    project, shifted_recipe, tmp_path, monkeypatch, mode
+):
+    """The exported src/main.cpp keeps its original path after restoration."""
+    locked, _ = shifted_recipe
+    (project / "conan.lock").write_text(json.dumps({"requires": [locked]}))
+    monkeypatch.setenv("ASHIBA_MODE", mode)
+    output = tmp_path / "dist"
+    name = build.build_sdist(output)
+    with tarfile.open(output / name) as archive:
+        archive.extractall(tmp_path / "unpacked", filter="data")
+    unpacked = tmp_path / "unpacked" / name.removesuffix(".tar.gz")
+    result = build.prepare(
+        replace(
+            build.load_settings(unpacked),
+            mode="development",
+            stage="recipes",
+            conan_home=tmp_path / "read-home",
+            output=tmp_path / "out",
+        )
+    )
+    assert result.recipe_references == (locked,)
+    assert (
+        result.recipe_folders["sdk"] / "src/main.cpp"
+    ).read_bytes() == b"int main() {}\n"
+
+
+@pytest.mark.req("SP-ASHIBA-063")
+@pytest.mark.parametrize("binding", ["object", "callable"])
+def test_sdist_reports_the_platform_selected_by_the_wrapper(
+    project, shifted_recipe, tmp_path, monkeypatch, binding
+):
+    """A wrapper's single wheel setting identifies the platform with the mismatch."""
+    locked, moved = shifted_recipe
+    (project / "linux.lock").write_text(json.dumps({"requires": [locked]}))
+    (project / "mac.lock").write_text(json.dumps({"requires": [moved]}))
+    with (project / "pyproject.toml").open("a") as config:
+        config.write(
+            '[tool.ashiba.platforms.linux-x86_64]\nlockfile = "linux.lock"\n'
+            '[tool.ashiba.platforms.macos-aarch64]\nlockfile = "mac.lock"\n'
+        )
+    monkeypatch.setenv("ASHIBA_MODE", "offline")
+    settings = load_wheel_platform(project, "linux-x86_64", monkeypatch)
+    assert settings.lockfile == project / "linux.lock"
+    backend = build.Backend(
+        settings=settings if binding == "object" else lambda config: settings
+    )
+    output = tmp_path / "dist"
+    source = checked_conan("2.34.0", tmp_path / "inspect").recipe_source_folder(locked)
+    (source / "src/main.cpp").rename(tmp_path / "withheld")
+    with pytest.raises(AshibaError) as caught:
+        backend.build_sdist(output)
+    assert_sdist_mismatch(caught.value, "linux-x86_64", locked, "integrity")
+    assert not list(output.glob("*.tar.gz"))
+
+
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.req("SP-ASHIBA-063")
+def test_sdist_keeps_a_file_exported_from_outside_the_recipe(
+    project, recipe_project, tmp_path, monkeypatch
+):
+    """The cached export carries the notice when the recipe needs its parent."""
+    conan, reference, _, _ = recipe_project
+    recipe = tmp_path / "recipes" / "sdk"
+    (recipe.parent / "NOTICE").write_text("outside the recipe\n")
+    with (recipe / "conanfile.py").open("a") as file:
+        file.write(
+            "    def export(self):\n"
+            "        from pathlib import Path\n"
+            "        import shutil\n"
+            '        shutil.copyfile(Path(self.recipe_folder).parent / "NOTICE",\n'
+            '                        Path(self.export_folder) / "NOTICE")\n'
+        )
+    locked = conan.export_recipe(recipe, reference)
+    (project / "conan.lock").write_text(json.dumps({"requires": [locked]}))
+    monkeypatch.setenv("CONAN_HOME", conan.environment["CONAN_HOME"])
+    output = tmp_path / "dist"
+    (recipe.parent / "NOTICE").unlink()
+    name = build.build_sdist(output)
+    with tarfile.open(output / name) as archive:
+        assert saved_files(archive, "sdk")["e/NOTICE"].decode().splitlines() == [
+            "outside the recipe"
+        ]
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-063")
+def test_sdist_checks_cache_save_support_only_for_bundles(
+    recipe_project, project, tmp_path, monkeypatch, python_command
+):
+    """Only a request to bundle a recipe needs Conan's --no-source option."""
+    installed = shutil.which("conan")
+    executable = python_command(
+        tmp_path / "old-cli",
+        "conan",
+        "import subprocess, sys\n"
+        "if sys.argv[1:3] == ['cache', 'save']:\n"
+        "    if '--help' in sys.argv:\n"
+        "        print('usage: conan cache save [--file FILE]')\n"
+        "        sys.exit(0)\n"
+        "    sys.exit(2)\n"
+        f"sys.exit(subprocess.call([{installed!r}, *sys.argv[1:]]))\n",
+    )
+    monkeypatch.setenv("CONAN_HOME", str(tmp_path / "seed-home"))
+    settings = build.load_settings(project, overrides={"conan-executable": executable})
+    calls = observe_processes(monkeypatch)
+    empty = replace(settings, recipes=replace(settings.recipes, names=()))
+    build.Backend(settings=empty).build_sdist(tmp_path / "empty")
+    assert calls == []
+    with pytest.raises(AshibaError) as caught:
+        build.Backend(settings=settings).build_sdist(tmp_path / "dist")
+    assert "2.34.0" in caught.value.reason
+    assert "--no-source" in str(caught.value)
+    assert "Conan" in caught.value.next_action
+    assert not (tmp_path / "dist").exists()
+    assert not any(c[1] in ("export", "source") for c in calls)
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-063")
+@pytest.mark.skipif(os.name == "nt", reason="Windows chmod cannot set directory modes")
+@pytest.mark.parametrize("mode", [0o700, 0o755])
+def test_sdist_keeps_the_locked_directory_permissions_record(
+    project, tmp_path, monkeypatch, mode
+):
+    """An export hook records the original permissions even across different umasks."""
+    root = tmp_path / "original"
+    folder = root / "recipes" / "example" / "assets"
+    folder.mkdir(parents=True)
+    folder.chmod(mode)
+    (folder / "sample.txt").write_text("asset")
+    template = layout_recipe_template(
+        root,
+        '    name = "example"\n    exports = "assets/*"\n'
+        "    def export_sources(self):\n"
+        '        assets = Path(self.recipe_folder) / "assets"\n'
+        '        path = Path(self.export_sources_folder) / "permissions.txt"\n'
+        "        path.write_text(oct(assets.stat().st_mode & 0o777))\n",
+    )
+    assert template[2][1]["permissions.txt"] == oct(mode).encode()
+    target = "linux-x86_64"
+    mask = os.umask(0o077 if mode == 0o755 else 0o022)
+    try:
+        unpacked = unpack_transfer_sdist(
+            project, template, tmp_path, monkeypatch, target, "offline"
+        )
+    finally:
+        os.umask(mask)
+    assert_transfer_in_fresh_cache(
+        unpacked, target, template, tmp_path, monkeypatch, "permissions.txt"
+    )
+
+
+@pytest.fixture(
+    scope="session",
+    params=[0o2000, 0o1000, 0o3000],
+    ids=["setgid", "sticky", "setgid-sticky"],
+)
+def directory_mode_recipe(tmp_path_factory, request):
+    """Conan inherits setgid from storage and the recipe can add sticky."""
+    special = request.param
+    if special & 0o2000 and sys.platform != "linux":
+        pytest.skip("This case requires Linux setgid directory inheritance")
+    root = tmp_path_factory.mktemp("directory-mode")
+    storage = root / "seed-home" / "p"
+    storage.mkdir(parents=True)
+    parent_mode = 0o700 | (special & 0o2000)
+    storage.chmod(parent_mode)
+    assert storage.stat().st_mode & 0o7777 == parent_mode
+    template = layout_recipe_template(
+        root,
+        '    name = "example"\n'
+        "    def export_sources(self):\n"
+        '        assets = Path(self.export_sources_folder) / "assets"\n'
+        "        assets.mkdir()\n"
+        f"        assets.chmod(assets.stat().st_mode | {special & 0o1000:#o})\n"
+        '        (assets / "data.txt").write_bytes(b"example")\n',
+    )
+    return template, special
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-063")
+@pytest.mark.skipif(os.name == "nt", reason="Windows chmod cannot set directory modes")
+@pytest.mark.parametrize("source", ["sdist", "cli"])
+def test_locked_recipe_with_setgid_or_sticky_directories(
+    project,
+    directory_mode_recipe,
+    tmp_path,
+    monkeypatch,
+    wheel_platforms,
+    run_conan,
+    source,
+):
+    """An sdist or a direct Conan save restores both locked trees in an empty cache."""
+    template, special = directory_mode_recipe
+    target, _ = wheel_platforms
+    if source == "sdist":
+        unpacked = unpack_transfer_sdist(
+            project, template, tmp_path, monkeypatch, target, "offline"
+        )
+    else:
+        original = configure_example_sdist(
+            project, template, tmp_path, monkeypatch, target, "offline"
+        )
+        original.unlink()
+        save_recipe_with_cli(project, template[1], run_conan)
+        unpacked = project
+
+    with tarfile.open(unpacked / "ashiba-recipes/example/recipe.tgz") as package:
+        modes = {m.name.split("/", 1)[1]: m.mode & 0o7000 for m in package if m.isdir()}
+    assert modes["e"] == modes["es"] == special & 0o2000
+    assert modes["es/assets"] == special
+    assert_transfer_in_fresh_cache(
+        unpacked, target, template, tmp_path, monkeypatch, "assets/data.txt"
+    )
+
+
+@pytest.fixture(scope="session")
+def saved_recipe(tmp_path_factory, wheel_recipe_template, run_conan):
+    """Use the pinned CLI to create a real cache archive with export sources."""
+    source, reference, payload = wheel_recipe_template
+    root = tmp_path_factory.mktemp("saved-recipe")
+    home = shutil.copytree(source.parent / "seed-home", root / "home")
+    bundle = root / "recipe.tgz"
+    env = {**os.environ, "CONAN_HOME": str(home), "TMPDIR": str(root)}
+    metadata = run_conan(
+        ["conan", "cache", "path", reference, "--folder=metadata"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    (Path(metadata.stdout.strip()) / "info.txt").write_bytes(b"recipe metadata")
+    run_conan(
+        ["conan", "cache", "save", reference, "--no-source", "--file", str(bundle)],
+        env=env,
+        capture_output=True,
+        check=True,
+    )
+    return bundle, reference, payload
+
+
+@pytest.fixture
+def recipe_bundle(saved_recipe, tmp_path, project, monkeypatch, wheel_platforms):
+    bundle, locked, payload = saved_recipe
+    home = shutil.copytree(bundle.parent / "home", tmp_path / "home")
+    monkeypatch.setenv("CONAN_HOME", str(home))
+    (project / "conanfile.py").touch()
+    (project / "profile").touch()
+    (project / "conan.lock").write_text(json.dumps({"requires": [locked]}))
+    (project / "PKG-INFO").touch()
+    with (project / "pyproject.toml").open("a") as config:
+        config.write(
+            f"[tool.ashiba.platforms.{wheel_platforms[0]}.recipes]\n"
+            f'location = "absent.tgz"\nsha256 = "{"0" * 64}"\n'
+            'names = ["accelerator"]\ninclude-sdist = true\n'
+        )
+    folder = project / "ashiba-recipes" / "accelerator"
+    folder.mkdir(parents=True)
+    archive = shutil.copyfile(bundle, folder / "recipe.tgz")
+    settings = build.load_settings(project, overrides={"stage": "recipes"})
+    return archive, settings, locked, payload
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-040")
+@pytest.mark.req("SP-ASHIBA-063")
+def test_sdist_round_trip_preserves_a_plus_in_the_recipe_name(
+    recipe_project, project, tmp_path, monkeypatch
+):
+    """A recipe named lib+c survives bundling and preparation in a fresh cache."""
+    conan, _, _, original = recipe_project
+    recipe = tmp_path / "recipes" / "sdk"
+    source = recipe / "conanfile.py"
+    source.write_text(source.read_text().replace('"sdk"', '"lib+c"'))
+    locked = conan.export_recipe(recipe, "lib+c/1.0#" + "0" * 32)
+    (project / "conan.lock").write_text(json.dumps({"requires": [locked]}))
+    config = project / "pyproject.toml"
+    config.write_text(config.read_text().replace('["sdk"]', '["lib+c"]'))
+    monkeypatch.setenv("CONAN_HOME", conan.environment["CONAN_HOME"])
+    original.unlink()
+
+    output = tmp_path / "dist"
+    name = build.build_sdist(output)
+    with tarfile.open(output / name) as package:
+        package.extractall(tmp_path / "unpacked", filter="data")
+    unpacked = tmp_path / "unpacked" / name.removesuffix(".tar.gz")
+    settings = build.load_settings(unpacked, overrides={"stage": "recipes"})
+    result = build.prepare(replace(settings, conan_home=tmp_path / "reader"))
+    assert result.recipe_references == (locked,)
+    assert (result.recipe_folders["lib+c"] / "conanfile.py").read_bytes() == (
+        source.read_bytes()
+    )
+    assert not (settings.output / "logs").exists()
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-063")
+def test_sdist_and_preparation_ignore_unrelated_binary_contents(
+    recipe_bundle, project, tmp_path, run_conan, write_profile, monkeypatch
+):
+    """A file added to a binary cannot prevent saving or reusing its recipe."""
+    _, settings, locked, payload = recipe_bundle
+    profile = write_profile(project / "profile")
+    result = run_conan(
+        [
+            "conan",
+            "install",
+            f"--requires={locked}",
+            "--build=missing",
+            "--no-remote",
+            "-pr:h",
+            str(profile),
+            "-pr:b",
+            str(profile),
+            "-of",
+            str(tmp_path / "install"),
+            "--format=json",
+        ],
+        capture_output=True,
+        check=True,
+    )
+    nodes = json.loads(result.stdout)["graph"]["nodes"]
+    binary = next(node for node in nodes.values() if node.get("ref") == locked)
+    extra = Path(binary["package_folder"]) / "unrelated.txt"
+    extra.write_bytes(b"binary only")
+
+    monkeypatch.setenv("ASHIBA_MODE", "offline")
+    output = tmp_path / "dist"
+    name = build.build_sdist(output)
+    with tarfile.open(output / name) as package:
+        assert saved_files(package, "accelerator")["es/accelerator.cpp"] == payload
+    prepared = build.prepare(replace(settings, mode="development"))
+    assert prepared.recipe_references == (locked,)
+    assert extra.read_bytes() == b"binary only"
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-040")
+@pytest.mark.req("SP-ASHIBA-063")
+def test_extra_recipe_export_stops_bundling_and_logs_the_preparation_failure(
+    recipe_bundle, tmp_path, monkeypatch
+):
+    """Both operations reject a modified recipe and preserve the local change."""
+    # Conan only names the modified file when diagnostics are enabled.
+    monkeypatch.delenv("CONAN_LOG_LEVEL", raising=False)
+    _, settings, locked, _ = recipe_bundle
+    conan = checked_conan("2.34.0", settings.output)
+    extra = conan.recipe_folder(locked) / "modified.txt"
+    extra.write_bytes(b"recipe change")
+    monkeypatch.setenv("ASHIBA_MODE", "offline")
+    output = tmp_path / "dist"
+    with pytest.raises(AshibaError, match=locked):
+        build.build_sdist(output)
+    assert not list(output.glob("*.tar.gz"))
+    with pytest.raises(AshibaError) as caught:
+        build.prepare(replace(settings, mode="development"))
+    log = settings.output / "logs" / "check-recipe-integrity.log"
+    assert str(log) in caught.value.reason and locked in caught.value.reason
+    assert extra.name in log.read_text(encoding="utf-8")
+    assert "ASHIBA_PACKAGE_STORAGE" in caught.value.next_action
+    assert extra.read_bytes() == b"recipe change"
+
+
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.req("SP-ASHIBA-040")
+@pytest.mark.parametrize(
+    "command, isolated, log_name",
+    [
+        ("save", False, "cache-save.log"),
+        ("save-help", False, "cache-save.log"),
+        ("restore", False, "cache-restore.log"),
+        ("restore", True, "cache-restore.log"),
+        ("check-integrity", False, "check-recipe-integrity.log"),
+        ("check-integrity", True, "check-recipe-integrity.log"),
+        ("path", False, "cache-path.log"),
+        ("path", True, "cache-path.log"),
+        ("list", False, "cache-path.log"),
+    ],
+)
+@pytest.mark.parametrize("credentials", [False, True], ids=["anonymous", "auth"])
+def test_recipe_cache_logs_follow_the_home_used_by_the_failed_command(
+    recipe_bundle,
+    project,
+    tmp_path,
+    monkeypatch,
+    command,
+    isolated,
+    log_name,
+    credentials,
+):
+    """Only anonymous failures report a log with both streams in the output."""
+    _, settings, locked, _ = recipe_bundle
+    home = Path(os.environ["CONAN_HOME"])
+    if command == "restore" and not isolated:
+        home = tmp_path / "empty"
+    if isolated:
+        # A probe from the caller's cwd would consult the wrong home.
+        (project / ".conanrc").write_text(f"conan_home={home.as_posix()}\n")
+        (home / "credentials.json").write_text("{}")
+    run = subprocess.run
+    failures = []
+
+    def fail_cache_command(args, **kwargs):
+        if args[1] in ("cache", "list"):
+            actual = args[2] if args[1] == "cache" else "list"
+            if "--help" in args:
+                actual += "-help"
+            target = Path(kwargs["env"]["CONAN_HOME"])
+            if actual == command and (target != home) == isolated:
+                if credentials:
+                    (target / "credentials.json").write_text("{}")
+                failures.append(actual)
+                return subprocess.CompletedProcess(args, 1, "sample out", "sample err")
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fail_cache_command)
+    with pytest.raises(AshibaError) as caught:
+        if command.startswith("save"):
+            # Inspect the hook's output before its temporary directory is removed.
+            settings.output.mkdir()
+            build.Backend()._sdist_recipes({}, settings.output)
+        else:
+            build.prepare(replace(settings, conan_home=home))
+    assert failures == [command]
+    error = caught.value
+    assert "sample" not in str(error)
+    if command == "save-help":
+        assert "2.34.0" in str(error) and "--no-source" in error.next_action
+    else:
+        assert locked in error.reason and "ASHIBA_CONAN_HOME" in error.next_action
+    log = settings.output / "logs" / log_name
+    if credentials:
+        assert not log.parent.exists()
+        assert ".log" not in str(error)
+    else:
+        assert str(log) in str(error)
+        assert log.read_text(encoding="utf-8") == "sample out\nsample err"
+
+
+@pytest.mark.req("SP-ASHIBA-040")
+@pytest.mark.req("SP-ASHIBA-051")
+@pytest.mark.parametrize("occupied", [False, True], ids=["empty", "occupied"])
+def test_recipe_restore_reuses_the_selected_homes_effective_storage(
+    recipe_bundle, tmp_path, monkeypatch, occupied
+):
+    """Restore checks for conflicts in the configured storage without querying again."""
+    archive, settings, locked, payload = recipe_bundle
+    home = tmp_path / "reader"
+    home.mkdir()
+    storage = tmp_path / "custom storage"
+    (home / "global.conf").write_text(f"core.cache:storage_path={storage}\n")
+    if occupied:
+        with tarfile.open(archive) as package:
+            listing = json.load(package.extractfile("pkglist.json"))
+        recipe, revision = locked.split("#")
+        folder = listing[recipe]["revisions"][revision]["recipe_folder"]
+        (storage / folder).mkdir(parents=True)
+
+    restores = []
+    calls = observe_processes(monkeypatch, restore_homes=restores)
+    settings = replace(settings, conan_home=home)
+    if occupied:
+        with pytest.raises(AshibaError) as caught:
+            build.prepare(settings)
+        assert locked in caught.value.reason and home not in restores
+        assert "ASHIBA_PACKAGE_STORAGE" in caught.value.next_action
+    else:
+        result = build.prepare(settings)
+        assert result.recipe_references == (locked,)
+        assert result.package_storage == storage.resolve()
+        assert restores.count(home) == 1
+        assert (
+            result.recipe_folders["accelerator"] / "accelerator.cpp"
+        ).read_bytes() == payload
+    assert len([c for c in calls if c[1:3] == ["config", "show"]]) == 1
+
+
+def invalid_bundle(bundle, defect, *, folder=None):
+    """Vary a single input to verification while keeping the other members intact."""
+    result = io.BytesIO()
+    with (
+        tarfile.open(bundle) as original,
+        tarfile.open(fileobj=result, mode="w:gz") as altered,
+    ):
+        for member in original:
+            content = original.extractfile(member) if member.isfile() else None
+            if member.name == "pkglist.json":
+                data = json.load(content)
+                revisions = data["accelerator/2.0"]["revisions"]
+                entry = next(iter(revisions.values()))
+                if defect == "reference":
+                    data["accelerator/3.0"] = data.pop("accelerator/2.0")
+                elif defect == "binary":
+                    entry["packages"] = {"id": {"revisions": {"rev": {}}}}
+                elif defect == "folder":
+                    entry["recipe_folder"] = folder
+                elif defect == "index-setuid":
+                    member.mode |= 0o4000
+                content = io.BytesIO(json.dumps(data).encode())
+                member.size = len(content.getvalue())
+            elif defect == "folder":
+                member.name = folder + "/" + member.name.split("/", 1)[1]
+            elif member.name.endswith("/es/accelerator.cpp"):
+                if defect == "integrity":
+                    content = io.BytesIO(b"x" * member.size)
+                elif defect == "missing-sources":
+                    continue
+                elif defect == "file-setgid":
+                    member.mode |= 0o2000
+            elif member.name.endswith("/es") and defect == "missing-sources":
+                continue
+            elif member.name.endswith("/e") and defect == "directory-setuid":
+                member.mode |= 0o4000
+            altered.addfile(member, content)
+            if member.name.endswith("/e"):
+                if defect == "duplicate":
+                    altered.addfile(member)
+                elif defect == "outside":
+                    altered.addfile(tarfile.TarInfo("unrelated/file"))
+                elif defect == "link":
+                    link = tarfile.TarInfo(member.name + "/alias")
+                    link.type = tarfile.SYMTYPE
+                    link.linkname = "../../other"
+                    altered.addfile(link)
+                elif defect == "special":
+                    pipe = tarfile.TarInfo(member.name + "/pipe")
+                    pipe.type = tarfile.FIFOTYPE
+                    altered.addfile(pipe)
+            elif member.name.endswith("/e/conanfile.py") and defect in (
+                "symlink-sticky",
+                "hardlink-setgid",
+            ):
+                link = tarfile.TarInfo(member.name + ".alias")
+                if defect == "symlink-sticky":
+                    link.type = tarfile.SYMTYPE
+                    link.linkname = "conanfile.py"
+                    link.mode |= 0o1000
+                else:
+                    link.type = tarfile.LNKTYPE
+                    link.linkname = member.name
+                    link.mode |= 0o2000
+                altered.addfile(link)
+    return result.getvalue()
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-063")
+@pytest.mark.parametrize("folder", ["sub/folder", r"sub\folder", "..", "pkglist.json"])
+def test_unsafe_recipe_folder_stops_before_any_restore(
+    recipe_bundle, monkeypatch, folder
+):
+    """Even matching member names cannot authorize an unsafe cache folder."""
+    archive, settings, locked, _ = recipe_bundle
+    archive.write_bytes(invalid_bundle(archive, "folder", folder=folder))
+    calls = observe_processes(monkeypatch)
+    with pytest.raises(AshibaError) as caught:
+        build.prepare(settings)
+    assert locked in caught.value.reason
+    assert "sdist" in caught.value.next_action
+    assert not any(c[1:3] == ["cache", "restore"] for c in calls)
+
+
+@pytest.mark.req("SP-ASHIBA-008")
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-063")
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "reference",
+        "binary",
+        "outside",
+        "duplicate",
+        "link",
+        "index-setuid",
+        "file-setgid",
+        "directory-setuid",
+        "symlink-sticky",
+        "hardlink-setgid",
+        "special",
+        "missing-sources",
+        "integrity",
+    ],
+)
+@pytest.mark.parametrize("operation", ["create", "read"])
+def test_invalid_cache_archive_stops_before_publication_or_cache_update(
+    recipe_bundle, tmp_path, monkeypatch, wheel_platforms, defect, operation
+):
+    """A rejected recipe cannot change an existing sdist or the selected cache."""
+    archive, settings, locked, _ = recipe_bundle
+    original = archive.read_bytes()
+    invalid = invalid_bundle(archive, defect)
+    output = tmp_path / "sdist"
+    output.mkdir()
+    existing = output / "tiny_consumer-1.0.tar.gz"
+    existing.write_bytes(b"previous release")
+    selected = Path(os.environ["CONAN_HOME"])
+    if operation == "create":
+        monkeypatch.setenv("ASHIBA_MODE", "offline")
+    else:
+        selected = tmp_path / "reader-home"
+        settings = replace(
+            settings, conan_home=selected, package_storage=tmp_path / "p"
+        )
+    with monkeypatch.context() as context:
+        if operation == "create":
+            # Change the bytes in the outer tar, after Conan finished saving.
+            add = tarfile.TarFile.addfile
+
+            def substitute(package, info, fileobj=None):
+                if info.name.endswith("/ashiba-recipes/accelerator/recipe.tgz"):
+                    info.size = len(invalid)
+                    fileobj = io.BytesIO(invalid)
+                add(package, info, fileobj)
+
+            context.setattr(tarfile.TarFile, "addfile", substitute)
+        else:
+            archive.write_bytes(invalid)
+        restores = []
+        calls = observe_processes(context, restore_homes=restores)
+        with pytest.raises(AshibaError) as caught:
+            if operation == "create":
+                build.build_sdist(output)
+            else:
+                build.prepare(settings)
+        error = caught.value
+        assert locked in error.reason and wheel_platforms[0] in error.reason
+        if defect == "reference":
+            assert locked.replace("/2.0", "/3.0") in error.reason
+        assert error.next_action and "sdist" in error.next_action
+        assert selected not in restores
+        assert len(restores) == int(defect in ("missing-sources", "integrity"))
+        assert not any(c[1] in ("source", "export", "install") for c in calls)
+        assert list(output.iterdir()) == [existing]
+        assert existing.read_bytes() == b"previous release"
+    if operation == "create":
+        assert build.build_sdist(output) == existing.name
+        with tarfile.open(existing) as package:
+            files = saved_files(package, "accelerator")
+            assert files["d/metadata/info.txt"] == b"recipe metadata"
+    else:
+        archive.write_bytes(original)
+        assert build.prepare(settings).recipe_references == (locked,)
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.parametrize("defect", ["mixed", "directory", "symlink", "broken-link"])
+def test_recipe_bundle_requires_a_single_regular_file(
+    recipe_bundle, tmp_path, monkeypatch, wheel_platforms, defect
+):
+    """Invalid or ambiguous bundles must stop even if the recipe is cached."""
+    archive, settings, locked, _ = recipe_bundle
+    if defect == "mixed":
+        (archive.parent / "conanfile.py").write_text("# ambiguous\n")
+    else:
+        moved = archive.rename(tmp_path / "original.tgz")
+        if defect == "directory":
+            archive.mkdir()
+        else:
+            archive.symlink_to(moved if defect == "symlink" else tmp_path / "absent")
+    calls = observe_processes(monkeypatch)
+    with pytest.raises(AshibaError) as caught:
+        build.prepare(settings)
+    assert locked in caught.value.reason and wheel_platforms[0] in caught.value.reason
+    assert "recipe.tgz" in str(caught.value)
+    assert not any(
+        c[1] in ("export", "source") or c[1:3] == ["cache", "restore"] for c in calls
+    )
+
+
+@pytest.mark.req("SP-ASHIBA-009")
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-054")
+@pytest.mark.parametrize(
+    ("mode", "state"),
+    [
+        (mode, state)
+        for mode in ("development", "release", "offline")
+        for state in ("empty", "complete", "unfetched", "extra")
+        if mode != "offline" or state in ("empty", "complete")
+    ],
+)
+def test_prepare_uses_only_compatible_cache_entries(
+    recipe_bundle, partial_recipe_template, tmp_path, monkeypatch, mode, state
+):
+    """Online preparation can supply a missing recipe or just its export sources."""
+    archive, settings, locked, payload = recipe_bundle
+    if mode == "release":
+        baseline = tmp_path / "baseline"
+        baseline.touch()
+        with settings.config_file.open("a") as config:
+            config.write(
+                "[tool.ashiba.purposes.wheel]\n"
+                f"baseline = {json.dumps(str(baseline))}\n"
+                "[tool.ashiba.purposes.wheel.binaries]\n"
+                'repository = "example/deps"\ncatalog-tag = "v1"\n'
+                f'tool-commit = "abc"\ncatalog-sha256 = "{"b" * 64}"\n'
+            )
+        settings = build.load_settings(
+            settings.config_file, overrides={"stage": "recipes"}
+        )
+    home = Path(os.environ["CONAN_HOME"])
+    if state == "empty":
+        home = tmp_path / "empty-home"
+    elif state == "unfetched":
+        home = shutil.copytree(partial_recipe_template[0], tmp_path / "partial")
+    conan = checked_conan(
+        "2.34.0", settings.output, environ={**os.environ, "CONAN_HOME": str(home)}
+    )
+    if state == "extra":
+        additional = conan.recipe_source_folder(locked) / "additional.cpp"
+        additional.write_bytes(b"local data")
+    settings = replace(settings, mode=mode, conan_home=home)
+    restores = []
+    calls = observe_processes(monkeypatch, restore_homes=restores)
+    if mode == "offline":
+        if state == "empty":
+            with pytest.raises(AshibaError, match=locked):
+                build.prepare(settings)
+        else:
+            assert build.prepare(settings).recipe_references == (locked,)
+        assert not restores
+    elif state == "extra":
+        with pytest.raises(AshibaError) as caught:
+            build.prepare(settings)
+        assert locked in caught.value.reason
+        assert "ASHIBA_CONAN_HOME" in caught.value.next_action
+        assert "ASHIBA_PACKAGE_STORAGE" in caught.value.next_action
+        assert additional.read_bytes() == b"local data"
+        assert home not in restores
+        result = build.prepare(
+            replace(
+                settings,
+                conan_home=tmp_path / "clean",
+                package_storage=tmp_path / "packages",
+            )
+        )
+        assert result.recipe_references == (locked,)
+    else:
+        result = build.prepare(settings)
+        assert result.recipe_references == (locked,)
+        source = conan.recipe_source_folder(locked)
+        assert (
+            source is not None and (source / "accelerator.cpp").read_bytes() == payload
+        )
+        assert restores and restores[0] != home and not restores[0].exists()
+        assert restores[1:] == ([] if state == "complete" else [home])
+        restore_paths = [Path(c[3]) for c in calls if c[1:3] == ["cache", "restore"]]
+        assert len(set(restore_paths)) == 1 and archive not in restore_paths
+    assert not any(
+        c[1] in ("export", "source", "install") or Path(c[0]).stem == "gh"
+        for c in calls
+    )
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-034")
+def test_legacy_sdist_rebuild_exports_a_private_copy(
+    project, source_transfer_template, tmp_path, monkeypatch
+):
+    """Rebuilding a source bundle still exports a disposable copy of its recipe."""
+    target = "linux-x86_64"
+    archive = configure_example_sdist(
+        project, source_transfer_template, tmp_path, monkeypatch, target, "development"
+    )
+    archive.unlink()
+    (project / "PKG-INFO").touch()
+    shutil.copytree(
+        source_transfer_template[0].parent / "recipes", project / "ashiba-recipes"
+    )
+    original = recipe_snapshot(project / "ashiba-recipes")
+    commands = observe_processes(monkeypatch)
+    name = build.build_sdist(tmp_path / "dist")
+    assert sum(c[1] == "export" for c in commands) == 1
+    assert recipe_snapshot(project / "ashiba-recipes") == original
+    with tarfile.open(tmp_path / "dist" / name) as archive:
+        assert (
+            saved_files(archive, "example")["es/sample.cpp"]
+            == source_transfer_template[2][1]["sample.cpp"]
+        )
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-063")
+def test_cache_save_has_private_temporary_storage(
+    recipe_project, tmp_path, monkeypatch
+):
+    """Conan's pkglist.json belongs to one save even with a shared parent temp."""
+    monkeypatch.setenv("CONAN_HOME", str(tmp_path / "seed-home"))
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    monkeypatch.setenv("TMPDIR", str(shared))
+    run = subprocess.run
+    saves = []
+
+    def record(command, **kwargs):
+        if command[1:3] == ["cache", "save"] and "--no-source" in command:
+            assert command[3] == recipe_project[1]
+            private = Path(kwargs["env"]["TMPDIR"])
+            assert private.is_dir() and private != shared
+            saves.append(private)
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", record)
+    build.build_sdist(tmp_path / "first")
+    build.build_sdist(tmp_path / "second")
+    assert len(set(saves)) == len(saves) == 2
+    assert all(not path.exists() for path in saves)

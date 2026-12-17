@@ -7,10 +7,11 @@ import re
 import sys
 import tomllib
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
 from types import MappingProxyType
+from typing import Self
 
 from ashiba.errors import SettingsError
 
@@ -20,6 +21,9 @@ __all__ = [
     "BinaryRestore",
     "load_settings",
     "load_sdist_settings",
+    "SdistRecipeSettings",
+    "load_sdist_recipe_settings",
+    "recipe_platform",
 ]
 
 _RECIPE_DIRECTORY = "ashiba-recipes"
@@ -205,11 +209,62 @@ class Settings:
     conan_executable: Path | None = None
     host_profile_overlays: tuple[str, ...] = ()
     build_profile_overlays: tuple[str, ...] = ()
+    # Keep the row used for diagnostics when a wrapper copies the settings.
+    _platform: str | None = field(default=None, kw_only=True, repr=False, compare=False)
 
     @property
     def recipe_directory(self) -> Path:
         """The recipe location shared by sdist creation and extracted builds."""
         return self.config_file.parent / _RECIPE_DIRECTORY
+
+
+def recipe_platform(settings: Settings) -> str:
+    """Name the platform or unqualified purpose selected for a wrapper or reader."""
+    return settings._platform or settings.purpose
+
+
+@dataclass(frozen=True)
+class SdistRecipeSettings:
+    """Wheel platform locks, their inclusion requests, and one export cache."""
+
+    recipe_directory: Path
+    platform_locks: Mapping[str, Path]
+    recipe_archives: Mapping[str, RecipeArchive]
+    platform: str
+    conan_version: str
+    mode: str
+    output: Path
+    conan_home: Path | None
+    package_storage: Path | None
+    conan_executable: Path | None = None
+
+    @classmethod
+    def from_explicit(cls, settings: Settings | None, *, output: Path) -> Self | None:
+        """Use a wrapper's resolved settings as the only target for this sdist."""
+        if (
+            settings is None
+            or settings.recipes is None
+            or not settings.recipes.include_sdist
+        ):
+            return None
+        label = recipe_platform(settings)
+        try:
+            if not settings.recipes.names:
+                return None
+        except SettingsError as error:
+            raise _platform_settings_error(label, error) from None
+        return cls(
+            recipe_directory=settings.recipe_directory,
+            platform_locks=MappingProxyType({label: settings.lockfile}),
+            recipe_archives=MappingProxyType({label: settings.recipes}),
+            platform=label,
+            conan_version=settings.conan_version,
+            mode=settings.mode,
+            output=output,
+            conan_home=settings.conan_home,
+            package_storage=settings.package_storage,
+            conan_executable=settings.conan_executable,
+        )
 
 
 def load_settings(
@@ -237,12 +292,126 @@ def load_settings(
 
 
 def load_sdist_settings(project: str | Path) -> Settings | None:
-    """Load preparation inputs only when the project requests recipe inclusion."""
+    """Load the host's preparation inputs if it requests recipe inclusion."""
     found = _find_config(Path(project).resolve(), required=False)
     if found is None:
         return None
     file, document = found
     return _load_settings(file, document, "wheel", None, None, sdist_only=True)
+
+
+def load_sdist_recipe_settings(
+    project: str | Path, *, output: Path
+) -> SdistRecipeSettings | None:
+    """Read only the settings needed to bundle locked recipes for wheel targets."""
+    found = _find_config(Path(project).resolve(), required=False)
+    if found is None:
+        return None
+    file, document = found
+    layers = _project_layers(file, document, "wheel")
+    base, wheel = layers
+    platforms = (
+        [name for name in _PLATFORMS if all(layer.covers(name) for layer in layers)]
+        if any(layer.rows is not None for layer in layers)
+        else ["wheel"]
+    )
+    targets = {name: base.resolve(name) | wheel.resolve(name) for name in platforms}
+    root = file.parent
+    from_sdist = _is_extracted_sdist(file)
+    recipes = {}
+    for name, values in targets.items():
+        try:
+            archive = _recipe_archive(values, root, from_sdist=from_sdist)
+            if archive is not None and archive.include_sdist:
+                recipes[name] = archive
+        except SettingsError as error:
+            raise _platform_settings_error(name, error) from None
+    if not recipes:
+        return None
+
+    locks = {}
+    for name, values in targets.items():
+        try:
+            locks[name] = _lockfile(values, root, from_sdist=from_sdist)
+        except SettingsError as error:
+            raise _platform_settings_error(name, error) from None
+
+    # Use the host's settings if it bundles recipes. Otherwise use the first
+    # bundling platform in the supported order, or the sole unqualified settings.
+    host = _platform_name(platform.machine()) if platforms != ["wheel"] else "wheel"
+    selected = host if host in recipes else next(iter(recipes))
+    values = targets[selected] | _runtime_values(
+        os.environ, ("mode", "conan-home", "package-storage")
+    )
+    try:
+        return SdistRecipeSettings(
+            recipe_directory=root / _RECIPE_DIRECTORY,
+            platform_locks=MappingProxyType(locks),
+            recipe_archives=MappingProxyType(recipes),
+            platform=selected,
+            conan_version=_conan_version(
+                document, values, file.name == "pyproject.toml"
+            ),
+            mode=_mode(values),
+            output=output,
+            conan_home=_optional_path(
+                values, "conan-home", root, "directory", preserve_symlinks=True
+            ),
+            package_storage=_optional_path(
+                values, "package-storage", root, "directory"
+            ),
+        )
+    except SettingsError as error:
+        raise _platform_settings_error(selected, error) from None
+
+
+def _platform_settings_error(platform_name: str, error: SettingsError) -> SettingsError:
+    return SettingsError(
+        error.operation, f"{platform_name}: {error.reason}", error.next_action
+    )
+
+
+def _runtime_values(
+    environment: Mapping[str, str], keys: Sequence[str]
+) -> dict[str, object]:
+    values = {}
+    for key in keys:
+        name = "ASHIBA_" + key.upper().replace("-", "_")
+        if name in environment:
+            values[key] = environment[name]
+    return values
+
+
+def _recipe_archive(
+    values: Mapping[str, object],
+    root: Path,
+    *,
+    from_sdist: bool,
+    from_override: bool = False,
+) -> RecipeArchive | None:
+    if "recipes" not in values:
+        return None
+    value = values["recipes"]
+    if isinstance(value, Mapping):
+        value = dict(value)
+        if isinstance(value.get("names"), list):
+            value["names"] = value["names"].copy()
+    source = _RecipeDeclaration(value, root, from_sdist, from_override)
+    return _SelectedArchive(source=source)
+
+
+def _lockfile(
+    values: dict, root: Path, *, from_sdist: bool, from_override: bool = False
+) -> Path:
+    return _path(
+        _text(values, "lockfile"),
+        root,
+        "lockfile",
+        required=True,
+        kind="file",
+        from_sdist=from_sdist,
+        from_override=from_override,
+    )
 
 
 def _load_settings(
@@ -254,14 +423,10 @@ def _load_settings(
     *,
     sdist_only: bool = False,
 ) -> Settings | None:
-    values = _project_values(file, document, purpose)
+    values, selected_platform = _project_values(file, document, purpose)
 
     environment = os.environ if environ is None else environ
-    runtime_values = {}
-    for key in _BUILD_CHOICES:
-        name = "ASHIBA_" + key.upper().replace("-", "_")
-        if name in environment:
-            runtime_values[key] = environment[name]
+    runtime_values = _runtime_values(environment, _BUILD_CHOICES)
     if overrides is not None:
         _known_keys(overrides, _OVERRIDE_KEYS)
         runtime_values.update(overrides)
@@ -272,17 +437,9 @@ def _load_settings(
 
     root = file.parent
     from_sdist = _is_extracted_sdist(file)
-    recipes = None
-    if "recipes" in values:
-        value = values["recipes"]
-        if isinstance(value, Mapping):
-            value = dict(value)
-            if isinstance(value.get("names"), list):
-                value["names"] = value["names"].copy()
-        source = _RecipeDeclaration(
-            value, root, from_sdist, from_override="recipes" in runtime_values
-        )
-        recipes = _SelectedArchive(source=source)
+    recipes = _recipe_archive(
+        values, root, from_sdist=from_sdist, from_override="recipes" in runtime_values
+    )
     if sdist_only and (recipes is None or not recipes.include_sdist):
         return None
     version = _conan_version(document, values, file.name == "pyproject.toml")
@@ -290,6 +447,7 @@ def _load_settings(
     return Settings(
         config_file=file,
         purpose=purpose,
+        _platform=selected_platform,
         conan_version=version,
         consumer=_path(
             _text(values, "consumer"),
@@ -298,12 +456,9 @@ def _load_settings(
             required=True,
             from_sdist=from_sdist,
         ),
-        lockfile=_path(
-            _text(values, "lockfile"),
+        lockfile=_lockfile(
+            values,
             root,
-            "lockfile",
-            required=True,
-            kind="file",
             from_sdist=from_sdist,
             from_override="lockfile" in runtime_values,
         ),
@@ -325,7 +480,7 @@ def _load_settings(
         conf=_conan_values(values.get("conf", {}), "conf"),
         recipes=recipes,
         binaries=binaries,
-        mode=_choice(values.get("mode", "development"), "mode"),
+        mode=_mode(values),
         stage=_choice(values.get("stage", "all"), "stage"),
         output=_path(_text(values, "output"), root, "output", kind="directory"),
         baseline=_optional_path(
@@ -355,7 +510,42 @@ def _is_extracted_sdist(file: Path) -> bool:
     return file.name == "pyproject.toml" and (file.parent / "PKG-INFO").is_file()
 
 
-def _project_values(file: Path, document: dict, purpose: str) -> dict:
+def _project_values(
+    file: Path, document: dict, purpose: str
+) -> tuple[dict, str | None]:
+    base, selected = _project_layers(file, document, purpose)
+    current = (
+        _current_platform()
+        if base.rows is not None or selected.rows is not None
+        else None
+    )
+    return base.resolve(current) | selected.resolve(current), current
+
+
+@dataclass(frozen=True)
+class _PlatformLayer:
+    defaults: dict
+    rows: dict | None
+    scope: str
+
+    def covers(self, name: str) -> bool:
+        return self.rows is None or name in self.rows
+
+    def resolve(self, current: str | None) -> dict:
+        if self.rows is None:
+            return self.defaults
+        if current not in self.rows:
+            _fail(
+                f"{self.scope} has no row for the current platform {current}",
+                f"add [{self.scope}.{current}]; "
+                "leave it empty to inherit this scope's values",
+            )
+        return self.defaults | self.rows[current]
+
+
+def _project_layers(
+    file: Path, document: dict, purpose: str
+) -> tuple[_PlatformLayer, _PlatformLayer]:
     is_python = file.name == "pyproject.toml"
     if is_python:
         tool = _table(document.get("tool", {}), "tool")
@@ -367,21 +557,20 @@ def _project_values(file: Path, document: dict, purpose: str) -> dict:
     _known_keys(purposes, set(_CHOICES["purpose"]))
     selected = _table(purposes.get(purpose, {}), f"purposes.{purpose}")
     _known_keys(selected, (_KEYS - {"conan-version"}) | {"platforms"})
-    current = (
-        _current_platform()
-        if "platforms" in values or "platforms" in selected
-        else None
-    )
     prefix = "tool.ashiba." if is_python else ""
     base = {k: v for k, v in values.items() if k != "purposes"}
-    return _platform_values(base, prefix, current) | _platform_values(
-        selected, f"{prefix}purposes.{purpose}.", current
+    return _platform_layer(base, f"{prefix}platforms"), _platform_layer(
+        selected, f"{prefix}purposes.{purpose}.platforms"
     )
+
+
+def _platform_name(machine: str) -> str:
+    return f"{_SYSTEMS.get(sys.platform)}-{_CPUS.get(machine.lower())}"
 
 
 def _current_platform() -> str:
     machine = platform.machine()
-    name = f"{_SYSTEMS.get(sys.platform)}-{_CPUS.get(machine.lower())}"
+    name = _platform_name(machine)
     if name in _PLATFORMS:
         return name
     _fail(
@@ -390,11 +579,9 @@ def _current_platform() -> str:
     )
 
 
-def _platform_values(values: dict, prefix: str, current: str | None) -> dict:
-    result = {k: v for k, v in values.items() if k != "platforms"}
+def _platform_layer(values: dict, scope: str) -> _PlatformLayer:
     if "platforms" not in values:
-        return result
-    scope = f"{prefix}platforms"
+        return _PlatformLayer(values, None, scope)
     rows = _table(values["platforms"], scope)
     for name, row in rows.items():
         if name not in _PLATFORMS:
@@ -410,12 +597,8 @@ def _platform_values(values: dict, prefix: str, current: str | None) -> dict:
                     "place platform rows only in the base or purpose table",
                 )
         _known_keys(row, _KEYS - {"conan-version"})
-    if current not in rows:
-        _fail(
-            f"{scope} has no row for the current platform {current}",
-            f"add [{scope}.{current}]; leave it empty to inherit this scope's values",
-        )
-    return result | rows[current]
+    defaults = {k: v for k, v in values.items() if k != "platforms"}
+    return _PlatformLayer(defaults, rows, scope)
 
 
 def _fail(reason: str, action: str = "correct the named setting in the input file"):
@@ -506,6 +689,10 @@ def _choice(value: object, key: str) -> str:
     if value not in _CHOICES[key]:
         _fail(f"{key} is invalid", f"choose one {key}: {', '.join(_CHOICES[key])}")
     return value
+
+
+def _mode(values: Mapping[str, object]) -> str:
+    return _choice(values.get("mode", "development"), "mode")
 
 
 def _read_document(file: Path, *, key: str | None = None) -> dict:

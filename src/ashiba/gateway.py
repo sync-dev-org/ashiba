@@ -10,10 +10,12 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
+import zlib
 from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 
 from ashiba.errors import AshibaError
@@ -62,6 +64,10 @@ _CONAN_AUTH_FILES = (
 # "config home" must report one UTF-8 line. Surrogates cannot be encoded,
 # and a replacement character can indicate a decoding error in _run.
 _INVALID_HOME_CHARACTER = re.compile(r"[\r\n\0\ufffd\ud800-\udfff]")
+
+# Conan saves these sibling directories under the same names in recipe.tgz.
+_EXPORT = "e"
+_EXPORT_SOURCES = "es"
 
 
 def _run(
@@ -137,13 +143,14 @@ def _conan_home_entry_exists(path: Path) -> bool:
     return True
 
 
+def _is_conan_login_variable(key: str) -> bool:
+    return _CONAN_LOGIN_VARIABLE.fullmatch(key.upper() if _WINDOWS else key) is not None
+
+
 def _can_log_conan_failure(
     command: list[str], environment: Mapping[str, str], *, cwd: str | Path | None
 ) -> bool:
-    if any(
-        _CONAN_LOGIN_VARIABLE.fullmatch(key.upper() if _WINDOWS else key)
-        for key in environment
-    ):
+    if any(_is_conan_login_variable(key) for key in environment):
         return False
     executable = command[0]
     home = _query_conan_home(executable, environment, cwd=cwd)
@@ -200,36 +207,71 @@ def _execute(
             operation, "external command could not complete", next_action
         ) from None
     if check and result.returncode:
-        if (
-            failure_log is not None
-            and isinstance(command, list)
-            and _can_log_conan_failure(command, environment, cwd=run_options.get("cwd"))
-        ):
-            try:
-                failure_log.parent.mkdir(parents=True, exist_ok=True)
-                failure_log.write_text(
-                    result.stdout + "\n" + result.stderr, encoding="utf-8"
-                )
-            except OSError:
-                raise AshibaError(
-                    operation,
-                    f"external command failed; cannot write log {failure_log}",
-                    f"make the log directory writable, then {next_action}",
-                ) from None
-            raise AshibaError(
-                operation,
-                f"external command failed; Conan output is in {failure_log}",
-                f"read the Conan log, then {next_action}",
-            )
-        # Authentication output, including error bodies, must remain private.
-        raise AshibaError(operation, "external command failed", next_action)
+        raise _command_failure(
+            result,
+            environment,
+            operation,
+            next_action,
+            failure_log,
+            cwd=run_options.get("cwd"),
+        )
     return result
+
+
+def _command_failure(
+    result: subprocess.CompletedProcess,
+    environment: Mapping[str, str],
+    operation: str,
+    next_action: str,
+    failure_log: Path | None,
+    *,
+    cwd: str | Path | None,
+) -> AshibaError:
+    if (
+        failure_log is None
+        or not isinstance(result.args, list)
+        or not _can_log_conan_failure(result.args, environment, cwd=cwd)
+    ):
+        # Authentication output, including error bodies, must remain private.
+        return AshibaError(operation, "external command failed", next_action)
+    try:
+        failure_log.parent.mkdir(parents=True, exist_ok=True)
+        failure_log.write_text(result.stdout + "\n" + result.stderr, encoding="utf-8")
+    except OSError:
+        return AshibaError(
+            operation,
+            f"external command failed; cannot write log {failure_log}",
+            f"make the log directory writable, then {next_action}",
+        )
+    return AshibaError(
+        operation,
+        f"external command failed; Conan output is in {failure_log}",
+        f"read the Conan log, then {next_action}",
+    )
 
 
 def _dependency_environment(environ: Mapping[str, str]) -> dict[str, str]:
     return {
         k: v for k, v in environ.items() if k not in _TOKEN_VARIABLES | _GIT_VARIABLES
     }
+
+
+def _temporary_conan_environment(
+    stage: Path, environ: Mapping[str, str]
+) -> dict[str, str]:
+    """Run Conan from stage so an outer .conanrc cannot redirect its home."""
+    home = stage / "home"
+    home.mkdir(mode=0o700)
+    # Conan resolves ./ paths from the .conanrc directory.
+    (stage / ".conanrc").write_text("conan_home=./home\n", encoding="ascii")
+    environment = {**environ, "CONAN_HOME": str(home)}
+    if "PATH" in environment:
+        # Wrappers must still find tools relative to the caller's cwd.
+        environment["PATH"] = os.pathsep.join(
+            _absolute_path_entry(entry)
+            for entry in environment["PATH"].split(os.pathsep)
+        )
+    return environment
 
 
 def _storage_action(home: Path) -> str:
@@ -338,6 +380,143 @@ def _restoration_failure(stderr: str, action: str) -> AshibaError:
     return AshibaError("restore dependency binaries", "external command failed", action)
 
 
+def _unique_entries(pairs: list[tuple[str, object]]) -> dict:
+    entries = dict(pairs)
+    if len(entries) != len(pairs):
+        raise ValueError("duplicate key in pkglist.json")
+    return entries
+
+
+def _recipe_sources(export: Path) -> tuple[Path | None, bool]:
+    """Locate the sources directory and report whether it has entries."""
+    operation = "locate recipe export sources"
+    action = "prepare the locked recipe with ashiba prepare --stage recipes"
+    # --folder export_source fails for both missing sources and CLI errors.
+    # Inspect the siblings of the locked export in the actual cache instead.
+    if export.name != _EXPORT:
+        raise AshibaError(operation, "unexpected Conan recipe cache layout", action)
+    folder = export.parent / _EXPORT_SOURCES
+    try:
+        if folder not in export.parent.iterdir():
+            return None, False
+        return folder, any(folder.iterdir())
+    except OSError:
+        raise AshibaError(
+            operation, "cannot read the recipe export sources", action
+        ) from None
+
+
+def _recipe_cache_folder(listing: dict, reference: str) -> str:
+    """Both pkglist.json and the restore result must name just the locked recipe."""
+    ((recipe, data),) = listing.items()
+    ((revision, entry),) = data["revisions"].items()
+    actual = f"{recipe}#{revision}"
+    if actual != reference:
+        raise AshibaError(
+            "check saved recipe",
+            f"obtained {actual} instead of {reference}",
+            "rebuild the sdist with the matching lock",
+        )
+    folder = entry["recipe_folder"]
+    if (
+        set(data) != {"revisions"}
+        or set(entry) - {"recipe_folder", "timestamp"}
+        or not isinstance(folder, str)
+        or folder in ("", ".", "..", "pkglist.json")
+        or "/" in folder
+        or "\\" in folder
+    ):
+        raise ValueError("expected one recipe without binaries")
+    return folder
+
+
+def _check_recipe_members(package: tarfile.TarFile, folder: str) -> None:
+    """Conan extracts every member. Limit extraction to the saved recipe trees."""
+    roots = {f"{folder}/{name}" for name in (_EXPORT, _EXPORT_SOURCES, "d/metadata")}
+    seen = {}
+    for member in package:
+        name = member.name
+        path = PurePosixPath(name)
+        if (
+            name != path.as_posix()
+            or ".." in path.parts
+            or "\\" in name
+            or ":" in name
+            or name in seen
+            # Directories can inherit setgid, and recipes can set the sticky bit.
+            or member.mode & (0o4000 if member.isdir() else 0o7000)
+        ):
+            raise ValueError("invalid or repeated path")
+        if name == "pkglist.json":
+            if member.type != tarfile.REGTYPE:
+                raise ValueError("expected regular pkglist.json")
+        elif name in roots:
+            if not member.isdir():
+                raise ValueError("expected directory")
+        elif seen.get(str(path.parent)) != tarfile.DIRTYPE:
+            # cache save lists parents first. Never write through a link.
+            raise ValueError("unexpected parent directory")
+        elif member.issym():
+            target = PurePosixPath(member.linkname)
+            if (
+                target.is_absolute()
+                or "\\" in member.linkname
+                or ":" in member.linkname
+            ):
+                raise ValueError("expected relative link")
+            parent = path.parent
+            for index, part in enumerate(target.parts):
+                if part != "..":
+                    # A prior component could itself be a link.
+                    if ".." in target.parts[index:]:
+                        raise ValueError("ambiguous link target")
+                    break
+                if str(parent) in roots:
+                    raise ValueError("link leaves the recipe tree")
+                parent = parent.parent
+        elif member.islnk():
+            if (
+                member.linkname == "pkglist.json"
+                or seen.get(member.linkname) != tarfile.REGTYPE
+            ):
+                raise ValueError("invalid hard link")
+        elif member.type not in (tarfile.DIRTYPE, tarfile.REGTYPE):
+            raise ValueError("unexpected file type")
+        seen[name] = member.type
+    for filename in ("conanfile.py", "conanmanifest.txt"):
+        if seen.get(f"{folder}/{_EXPORT}/{filename}") != tarfile.REGTYPE:
+            raise ValueError("incomplete recipe export")
+
+
+def _inspect_recipe_archive(archive: Path, reference: str) -> str:
+    try:
+        with tarfile.open(archive, "r:gz") as package:
+            index = package.getmember("pkglist.json")
+            if index.type != tarfile.REGTYPE:
+                raise ValueError
+            with package.extractfile(index) as stream:
+                listing = json.load(stream, object_pairs_hook=_unique_entries)
+            folder = _recipe_cache_folder(listing, reference)
+            _check_recipe_members(package, folder)
+            return folder
+    except (
+        AttributeError,
+        KeyError,
+        TypeError,
+        ValueError,
+        RecursionError,
+        OSError,
+        EOFError,
+        tarfile.TarError,
+        zlib.error,
+    ):
+        raise AshibaError(
+            "check saved recipe",
+            "invalid recipe.tgz contents or pkglist.json",
+            "rebuild the sdist with a complete recipe cache",
+        ) from None
+
+
 @dataclass(frozen=True)
 class Conan:
     """Operations on one checked CLI and its token-free process environment.
@@ -349,6 +528,7 @@ class Conan:
     executable: str
     environment: Mapping[str, str]
     _output: Path
+    _cwd: Path | None = None
 
     @staticmethod
     def validate_home(home: str | Path, source: str) -> None:
@@ -777,71 +957,231 @@ class Conan:
 
     def recipe_cached(self, reference: str) -> bool:
         """Check the local cache for an exact recipe revision without remotes."""
+        operation = "check recipe cache"
+        action = "check the Conan home and locked recipe reference"
+        recipe, revision = reference.split("#", 1)
+        # An exact pattern reports a missing revision as a query error. With
+        # #* a miss is an empty listing or a set of other revisions.
         result = _execute(
-            [self.executable, "cache", "path", reference],
+            [self.executable, "list", f"{recipe}#*", "--format=json"],
             self.environment,
-            "check recipe cache",
-            "check the Conan home and locked recipe reference",
+            operation,
+            action,
+            cwd=self._cwd,
             check=False,
         )
-        return result.returncode == 0
+        # Conan can return a Local Cache error even with a zero exit status.
+        if not result.returncode:
+            try:
+                local = json.loads(result.stdout)["Local Cache"]
+                if local == {}:
+                    return False
+                revisions = local[recipe]["revisions"]
+                if "error" not in local and isinstance(revisions, dict):
+                    return revision in revisions
+            except (KeyError, TypeError, ValueError):
+                pass
+        raise _command_failure(
+            result,
+            self.environment,
+            operation,
+            action,
+            self._output / "logs" / "cache-path.log",
+            cwd=self._cwd,
+        )
 
     def recipe_folder(self, reference: str) -> Path:
         """Return the cache export directory for the exact locked revision."""
+        return self._recipe_export(reference, "locate recipe export")
+
+    def _recipe_export(self, reference: str, operation: str) -> Path:
         action = "prepare the locked recipe with ashiba prepare --stage recipes"
         result = _execute(
             [self.executable, "cache", "path", reference],
             self.environment,
-            "locate recipe export",
+            operation,
             action,
+            cwd=self._cwd,
+            failure_log=self._output / "logs" / "cache-path.log",
         )
         folder = Path(result.stdout.strip())
         if not result.stdout.strip() or not (folder / "conanfile.py").is_file():
             raise AshibaError(
-                "locate recipe export",
+                operation,
                 "Conan returned no recipe export directory",
                 action,
             )
         return folder
 
-    def recipe_source_folder(self, reference: str) -> Path | None:
+    def recipe_source_folder(
+        self, reference: str, *, export: Path | None = None
+    ) -> Path | None:
         """Return the locked export sources, or None for an absent or empty folder."""
-        operation = "locate recipe export sources"
-        action = "prepare the locked recipe with ashiba prepare --stage recipes"
+        if export is None:
+            export = self._recipe_export(reference, "locate recipe export sources")
+        folder, has_entries = _recipe_sources(export)
+        return folder if has_entries else None
+
+    def require_recipe_save(self, version: str) -> None:
+        """Probe the selected executable only for a nonempty inclusion request."""
+        action = "pin and install a Conan version supporting cache save --no-source"
         result = _execute(
+            [self.executable, "cache", "save", "--help"],
+            self.environment,
+            f"check Conan {version} cache save",
+            action,
+            failure_log=self._output / "logs" / "cache-save.log",
+        )
+        if "--no-source" not in result.stdout.split():
+            raise AshibaError(
+                "check Conan cache save",
+                f"cannot verify cache save --no-source support in Conan {version}",
+                action,
+            )
+
+    def _check_recipe(
+        self, reference: str, *, allow_unfetched: bool = False
+    ) -> tuple[list[bytes], bool]:
+        """Check both export trees and return the manifest entries and completeness."""
+        operation = "check recipe integrity"
+        action = "select a complete Conan cache"
+        export = self.recipe_folder(reference)
+        # A positional reference also selects every binary of this revision.
+        # A package list can name just the locked recipe, without any packages.
+        recipe, revision = reference.split("#", 1)
+        listing = {"Local Cache": {recipe: {"revisions": {revision: {}}}}}
+        with tempfile.TemporaryDirectory(dir=self._output) as temporary:
+            path = Path(temporary) / "recipe.json"
+            path.write_text(json.dumps(listing), encoding="utf-8")
+            _execute(
+                [self.executable, "cache", "check-integrity", "--list", str(path)],
+                self.environment,
+                operation,
+                action,
+                cwd=self._cwd,
+                failure_log=self._output / "logs" / "check-recipe-integrity.log",
+            )
+        # The first line is an export timestamp, independent of the revision.
+        manifest = (export / "conanmanifest.txt").read_bytes().splitlines()[1:]
+        # Only when es is absent, Conan 2.34 skips the entire export_source
+        # prefix, including ordinary exports such as export_source.txt.
+        sources, _ = _recipe_sources(export)
+        complete = True
+        if sources is None:
+            for line in manifest:
+                if line.startswith(b"export_source/"):
+                    complete = False
+                elif line.startswith(b"export_source"):
+                    raise AshibaError(operation, "missing recipe export", action)
+        if not complete and not allow_unfetched:
+            raise AshibaError(operation, "missing export sources", action)
+        return manifest, complete
+
+    def save_recipe(self, reference: str) -> Path:
+        """Save one complete recipe in the sdist hook's temporary output."""
+        self._check_recipe(reference)
+        stage = Path(tempfile.mkdtemp(dir=self._output))
+        archive = stage / "recipe.tgz"
+        # Conan writes a fixed pkglist.json in tempfile.gettempdir().
+        _execute(
             [
                 self.executable,
                 "cache",
-                "path",
+                "save",
                 reference,
-                "--folder",
-                "export_source",
+                "--no-source",
+                "--file",
+                str(archive),
             ],
+            {
+                **self.environment,
+                "TMPDIR": str(stage),
+                "TEMP": str(stage),
+                "TMP": str(stage),
+            },
+            "save sdist recipe",
+            "check the locked recipe and temporary directory",
+            failure_log=self._output / "logs" / "cache-save.log",
+        )
+        return archive
+
+    def _restore_recipe(
+        self, archive: Path, reference: str, folder: str
+    ) -> list[bytes]:
+        operation = "restore sdist recipe"
+        action = "check the sdist and Conan cache"
+        result = _execute(
+            [self.executable, "cache", "restore", str(archive), "--format=json"],
             self.environment,
             operation,
             action,
-            check=False,
+            cwd=self._cwd,
+            failure_log=self._output / "logs" / "cache-restore.log",
         )
-        if result.returncode:
-            # Conan's missing-folder diagnostic omits the recipe revision.
-            recipe = reference.split("#", 1)[0]
-            if (
-                f"'export_sources' folder does not exist for the reference {recipe}"
-                in result.stderr
-            ):
-                return None
-            raise AshibaError(operation, "external command failed", action)
-        if not result.stdout.strip():
-            raise AshibaError(
-                operation, "Conan returned no export source directory", action
-            )
-        folder = Path(result.stdout.strip())
         try:
-            return folder if folder.is_dir() and any(folder.iterdir()) else None
-        except OSError:
+            listing = _json_result(result, operation, action)
+            if (
+                set(listing) != {"Local Cache"}
+                or _recipe_cache_folder(listing["Local Cache"], reference) != folder
+            ):
+                raise ValueError
+        except (AttributeError, KeyError, TypeError, ValueError):
             raise AshibaError(
-                operation, "cannot read the recipe export sources", action
+                operation, "unexpected restored recipe list", action
             ) from None
+        manifest, _ = self._check_recipe(reference)
+        return manifest
+
+    def restore_recipe(
+        self, source: Path, reference: str, *, storage: Path | None = None
+    ) -> None:
+        """Verify a private copy before populating the selected cache."""
+        if (
+            not stat.S_ISREG(source.lstat().st_mode)
+            or source.parent.is_symlink()
+            or source.parent.parent.is_symlink()
+            or any(path != source for path in source.parent.iterdir())
+        ):
+            raise AshibaError(
+                "check saved recipe",
+                "expected only a regular recipe.tgz",
+                "provide a single saved recipe in the sdist",
+            )
+        with tempfile.TemporaryDirectory(dir=self._output) as temporary:
+            stage = Path(temporary)
+            archive = shutil.copyfile(source, stage / "recipe.tgz")
+            folder = _inspect_recipe_archive(archive, reference)
+            environment = _temporary_conan_environment(stage, self.environment)
+            isolated = Conan(
+                self.executable,
+                {
+                    k: v
+                    for k, v in environment.items()
+                    if not _is_conan_login_variable(k)
+                },
+                self._output,
+                _cwd=stage,
+            )
+            expected = isolated._restore_recipe(archive, reference, folder)
+            if storage is None:
+                return
+            if self.recipe_cached(reference):
+                manifest, complete = self._check_recipe(reference, allow_unfetched=True)
+                if manifest != expected:
+                    raise AshibaError(
+                        "check cached recipe",
+                        "cached manifest differs from the saved recipe",
+                        "choose an empty Conan cache",
+                    )
+                if complete:
+                    return
+            elif os.path.lexists(storage / folder):
+                raise AshibaError(
+                    "check cached recipe",
+                    "recipe directory already exists without a usable export",
+                    "choose an empty Conan cache",
+                )
+            self._restore_recipe(archive, reference, folder)
 
     def export_recipe(self, folder: Path, reference: str) -> str:
         """Export the locked name/version and return Conan's actual reference."""
@@ -902,13 +1242,9 @@ class Conan:
                 prefix=".recipe-download-", dir=destination.parent
             ) as temporary:
                 stage = Path(temporary).absolute()
+                environment = _temporary_conan_environment(stage, self.environment)
                 home, source = stage / "home", stage / "source"
-                home.mkdir(mode=0o700)
                 source.mkdir()
-                # Conan resolves ./ paths from the .conanrc directory.
-                (stage / ".conanrc").write_text(
-                    f"conan_home=./{home.name}\n", encoding="ascii"
-                )
                 if _requires_token(location):
                     authentication = _execute(
                         ["gh", "auth", "token"],
@@ -948,13 +1284,6 @@ class Conan:
                     f"        download(self, {location!r}, 'archive', retry=0)\n",
                     encoding="utf-8",
                 )
-                environment = {**self.environment, "CONAN_HOME": str(home)}
-                if "PATH" in environment:
-                    # Wrappers must still find tools relative to the caller's cwd.
-                    environment["PATH"] = os.pathsep.join(
-                        _absolute_path_entry(entry)
-                        for entry in environment["PATH"].split(os.pathsep)
-                    )
                 _execute(
                     [self.executable, "source", str(source), "-vwarning"],
                     environment,

@@ -7,18 +7,25 @@ import re
 import shutil
 import tarfile
 import tempfile
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field, replace
 from filecmp import cmp
 from pathlib import Path
 from types import MappingProxyType
 
 from ashiba.errors import AshibaError
 from ashiba.gateway import Conan, build_environment, checked_conan
-from ashiba.settings import Settings
+from ashiba.settings import (
+    RecipeArchive,
+    SdistRecipeSettings,
+    Settings,
+    recipe_platform,
+)
 
 __all__ = [
     "prepare",
+    "prepare_sdist_recipes",
     "check_conan_home",
     "PreparationResult",
     "extract_recipe_archive",
@@ -177,7 +184,7 @@ def _graph_arguments(settings: Settings) -> tuple[str, ...]:
 
 
 def _conan_paths(
-    settings: Settings,
+    settings: Settings | SdistRecipeSettings,
     environment: Mapping[str, str],
     *,
     allow_invalid_home: bool = False,
@@ -208,7 +215,7 @@ def _conan_paths(
 
 
 def _checked_conan_for_home(
-    settings: Settings, environment: dict[str, str], home: str
+    settings: Settings | SdistRecipeSettings, environment: dict[str, str], home: str
 ) -> Conan:
     environment["CONAN_HOME"] = home
     conan = checked_conan(
@@ -324,13 +331,30 @@ def prepare(
         remotes=settings.remotes,
     )
     references = ()
-    if settings.stage in ("recipes", "fetch", "all") and settings.mode != "offline":
-        references = _export_recipes(settings, conan, environ=environment)
-    elif settings.stage == "recipes" and settings.recipes is not None:
-        references = _locked_recipes(settings)
+    if settings.stage == "recipes" or (
+        settings.stage in ("fetch", "all") and settings.mode != "offline"
+    ):
+        references = _export_recipes(
+            replace(settings, package_storage=storage), conan, environ=environment
+        )
+    sdist_output = (
+        settings.output
+        if settings.stage == "recipes"
+        and settings.recipes is not None
+        and settings.recipes.include_sdist
+        else None
+    )
     folders = MappingProxyType(
         {
-            reference.split("/", 1)[0]: _recipe_folder(settings, conan, reference)
+            reference.split("/", 1)[0]: _recipe_folder(
+                conan,
+                reference,
+                sdist_output=sdist_output,
+                next_action=(
+                    "run ashiba prepare --mode development --stage recipes "
+                    "with the same --purpose and Conan cache, then retry"
+                ),
+            )
             for reference in references
         }
     )
@@ -416,56 +440,184 @@ def prepare(
     )
 
 
-def _recipe_folder(settings: Settings, conan: Conan, reference: str) -> Path:
-    """Stage both export trees when the recipe is intended for an sdist."""
-    export = conan.recipe_folder(reference)
-    if (
-        settings.stage != "recipes"
-        or settings.recipes is None
-        or not settings.recipes.include_sdist
-    ):
+_ExtractRecipe = Callable[[str], Path]
+
+
+def prepare_sdist_recipes(
+    settings: SdistRecipeSettings,
+) -> tuple[Mapping[str, Path], Callable[[_ExtractRecipe], None]]:
+    """Save one archive per name and retain its lock to check the finished tar."""
+    references = _sdist_references(settings)
+    environment = dict(os.environ)
+    try:
+        home, storage = _conan_paths(settings, environment)
+        conan = _checked_conan_for_home(settings, environment, home)
+        conan.require_recipe_save(settings.conan_version)
+        storage = conan.configure_cache(storage, remote_binaries=None)
+        settings = replace(settings, package_storage=storage)
+    except AshibaError as error:
+        raise _sdist_error(settings.platform, error) from None
+
+    archives = {}
+    checks = []
+    targets = (settings.platform,) + tuple(
+        label for label in settings.recipe_archives if label != settings.platform
+    )
+    with _recipe_archives(conan, settings.output, environment) as unpack:
+        for label in targets:
+            pending = {}
+            for reference in references[label]:
+                name = reference.split("/", 1)[0]
+                if name not in archives:
+                    pending[name] = reference
+            try:
+                _export_locked_recipes(
+                    pending.values(),
+                    settings,
+                    conan,
+                    settings.recipe_archives[label],
+                    unpack,
+                )
+            except AshibaError as error:
+                raise _sdist_error(label, error) from None
+            for name, reference in pending.items():
+                with _recipe_errors(label, reference):
+                    archives[name] = conan.save_recipe(reference)
+                checks.append((label, name, reference))
+
+    def verify(extract: _ExtractRecipe) -> None:
+        for label, name, reference in checks:
+            with _recipe_errors(label, reference):
+                conan.restore_recipe(extract(name), reference)
+
+    return MappingProxyType(archives), verify
+
+
+@contextmanager
+def _recipe_errors(label: str | None, reference: str) -> Iterator[None]:
+    """Keep diagnostics independent of the hook's temporary output and logs."""
+    try:
+        yield
+    except AshibaError as error:
+        reason = f"{error.operation}: {error.reason}"
+    except OSError:
+        reason = "cannot read the recipe or write the temporary archive"
+    else:
+        return
+    platform = f"{label}: " if label else ""
+    raise AshibaError(
+        "verify sdist recipe",
+        f"{platform}locked {reference}, {reason}",
+        "select a Conan home with complete export sources, or set "
+        "ASHIBA_CONAN_HOME and ASHIBA_PACKAGE_STORAGE to empty directories "
+        "and retry with ASHIBA_MODE=development. If a wrapper sets the mode, "
+        "choose development in the wrapper and update its cache paths. "
+        "If recipe.tgz is invalid, rebuild the sdist with the matching lock",
+    )
+
+
+@contextmanager
+def _recipe_for_export(
+    folder: Path, reference: str, *, from_archive: bool
+) -> Iterator[Path]:
+    """Give Conan a disposable input, preserving the layout used by the reader."""
+    if from_archive:
+        # The verified archive is already unpacked in a temporary tree. Keep
+        # its layout for recipes that read files outside their own directory.
+        yield folder
+        return
+    try:
+        with tempfile.TemporaryDirectory(prefix="ashiba-export-") as temporary:
+            # Hooks may use the folder name, read relative paths or move files.
+            # Keep both enclosing directories private to this export.
+            copy = Path(temporary) / folder.parent.name / folder.name
+            shutil.copytree(folder, copy, symlinks=True)
+            yield copy
+    except OSError:
+        raise AshibaError(
+            "copy recipe for export",
+            f"cannot prepare a temporary copy of {reference}",
+            "make the recipe readable and the temporary directory writable",
+        ) from None
+
+
+def _sdist_error(label: str, error: AshibaError) -> AshibaError:
+    return type(error)(error.operation, f"{label}: {error.reason}", error.next_action)
+
+
+def _sdist_references(settings: SdistRecipeSettings) -> dict[str, tuple[str, ...]]:
+    by_path = {}
+    locks = {}
+    for label, path in settings.platform_locks.items():
+        try:
+            if path not in by_path:
+                by_path[path] = _read_recipe_lock(path)
+        except AshibaError as error:
+            raise _sdist_error(label, error) from None
+        locks[label] = by_path[path]
+
+    declared_names = {}
+    for label, archive in settings.recipe_archives.items():
+        try:
+            declared_names[label] = archive.names
+        except AshibaError as error:
+            raise _sdist_error(label, error) from None
+
+    bundled = {name: {} for names in declared_names.values() for name in names}
+    for label, references in locks.items():
+        for reference in references:
+            name, separator, _ = reference.partition("/")
+            if separator and name in bundled:
+                bundled[name].setdefault(label, []).append(reference)
+    for name, targets in bundled.items():
+        if (
+            len(targets) > 1
+            and len({ref for refs in targets.values() for ref in refs}) > 1
+        ):
+            details = " | ".join(
+                f"{label}: {', '.join(refs)}" for label, refs in targets.items()
+            )
+            raise AshibaError(
+                "bundle sdist recipes",
+                f"recipe {name} has conflicting locked references ({details})",
+                "align the recipes declarations and regenerate the platform locks "
+                "to pin the same complete reference",
+            )
+    selected = {}
+    for label, names in declared_names.items():
+        try:
+            selected[label] = _select_locked_recipes(locks[label], names)
+        except AshibaError as error:
+            raise _sdist_error(label, error) from None
+    return selected
+
+
+def _recipe_folder(
+    conan: Conan,
+    reference: str,
+    *,
+    sdist_output: Path | None,
+    next_action: str,
+) -> Path:
+    """Keep the combined folder returned by the recipes stage to wrappers."""
+    try:
+        export = conan.recipe_folder(reference)
+    except AshibaError as error:
+        raise AshibaError(
+            error.operation,
+            f"cannot locate {reference} in the Conan cache ({error.reason})",
+            next_action,
+        ) from None
+    if sdist_output is None:
         return export
-    sources = conan.recipe_source_folder(reference)
+    sources = conan.recipe_source_folder(reference, export=export)
     if sources is None:
         return export
     name = reference.split("/", 1)[0]
     try:
-        staged = Path(tempfile.mkdtemp(prefix=".sdist-recipe-", dir=settings.output))
+        staged = Path(tempfile.mkdtemp(prefix=".sdist-recipe-", dir=sdist_output))
         shutil.copytree(export, staged, symlinks=True, dirs_exist_ok=True)
-        for source in sorted(sources.rglob("*")):
-            relative = source.relative_to(sources)
-            target = staged / relative
-            if target.exists() or target.is_symlink():
-                if source.is_symlink() or target.is_symlink():
-                    if (
-                        source.is_symlink()
-                        and target.is_symlink()
-                        and os.readlink(source) == os.readlink(target)
-                    ):
-                        continue
-                elif source.is_dir() and target.is_dir():
-                    continue
-                elif (
-                    source.is_file()
-                    and target.is_file()
-                    and cmp(source, target, shallow=False)
-                ):
-                    continue
-                raise AshibaError(
-                    "bundle sdist recipes",
-                    f"recipe {name} has conflicting export and export source "
-                    f"contents at {relative.as_posix()}",
-                    "make exports and exports_sources agree at that path, "
-                    "then deliberately regenerate the consumer lock",
-                )
-            if source.is_symlink():
-                target.symlink_to(
-                    os.readlink(source), target_is_directory=source.is_dir()
-                )
-            elif source.is_dir():
-                target.mkdir()
-            else:
-                shutil.copy2(source, target)
+        _merge_recipe_sources(sources, staged, name)
         return staged
     except OSError:
         raise AshibaError(
@@ -475,10 +627,50 @@ def _recipe_folder(settings: Settings, conan: Conan, reference: str) -> Path:
         ) from None
 
 
+def _merge_recipe_sources(sources: Path, staged: Path, name: str) -> None:
+    """Add export sources without overwriting different files in the export."""
+    for source in sorted(sources.rglob("*")):
+        relative = source.relative_to(sources)
+        target = staged / relative
+        if target.exists() or target.is_symlink():
+            if source.is_symlink() or target.is_symlink():
+                if (
+                    source.is_symlink()
+                    and target.is_symlink()
+                    and os.readlink(source) == os.readlink(target)
+                ):
+                    continue
+            elif source.is_dir() and target.is_dir():
+                continue
+            elif (
+                source.is_file()
+                and target.is_file()
+                and cmp(source, target, shallow=False)
+            ):
+                continue
+            raise AshibaError(
+                "bundle sdist recipes",
+                f"recipe {name} has conflicting export and export source "
+                f"contents at {relative.as_posix()}",
+                "make exports and exports_sources agree at that path, "
+                "then deliberately regenerate the consumer lock",
+            )
+        if source.is_symlink():
+            target.symlink_to(os.readlink(source), target_is_directory=source.is_dir())
+        elif source.is_dir():
+            target.mkdir()
+        else:
+            shutil.copy2(source, target)
+
+
 def _locked_recipes(settings: Settings) -> tuple[str, ...]:
     names = settings.recipes.names
+    return _select_locked_recipes(_read_recipe_lock(settings.lockfile), names)
+
+
+def _read_recipe_lock(lockfile: Path) -> tuple[str, ...]:
     try:
-        lock = json.loads(settings.lockfile.read_text(encoding="utf-8"))
+        lock = json.loads(lockfile.read_text(encoding="utf-8"))
         if not isinstance(lock, dict):
             raise ValueError
         references = []
@@ -497,12 +689,18 @@ def _locked_recipes(settings: Settings) -> tuple[str, ...]:
     except (OSError, ValueError):
         raise AshibaError(
             "read recipe lock",
-            "cannot read recipe references from the consumer lock",
+            f"cannot read recipe references from the consumer lock: {lockfile}",
             "provide a readable Conan lockfile with pinned recipe revisions",
         ) from None
+    return tuple(dict.fromkeys(references))
+
+
+def _select_locked_recipes(
+    references: tuple[str, ...], names: tuple[str, ...]
+) -> tuple[str, ...]:
     selected = []
     for name in names:
-        matches = list(dict.fromkeys(r for r in references if r.startswith(name + "/")))
+        matches = [r for r in references if r.startswith(name + "/")]
         if not matches or any(
             not re.fullmatch(re.escape(name) + r"/[^#%\s]+#[^#%\s]+", r)
             for r in matches
@@ -526,61 +724,111 @@ def _locked_recipes(settings: Settings) -> tuple[str, ...]:
 def _export_recipes(
     settings: Settings, conan: Conan, *, environ: Mapping[str, str] | None = None
 ) -> tuple[str, ...]:
-    """Reuse declared locked recipes or verify and export their archive entries.
-
-    Archives use ``recipes/<name>/conanfile.py`` at their root, matching the
-    organization's recipe release format. Only names declared by the consumer
-    are considered. The returned references include reused recipes.
-    """
+    """Return the declared references, whether freshly exported or reused."""
     recipes = settings.recipes
     if recipes is None:
         return ()
     references = _locked_recipes(settings)
+    with _recipe_archives(conan, settings.output, environ) as unpack:
+        _export_locked_recipes(
+            references,
+            settings,
+            conan,
+            recipes,
+            unpack,
+            label=recipe_platform(settings),
+        )
+    return references
+
+
+@contextmanager
+def _recipe_archives(
+    conan: Conan, output: Path, environ: Mapping[str, str] | None
+) -> Iterator[Callable[[RecipeArchive], Path]]:
+    """Unpack each requested, verified archive once for the lifetime of the exports."""
+    directories = {}
+    with ExitStack() as cleanup:
+
+        def unpack(archive: RecipeArchive) -> Path:
+            key = archive.location, archive.sha256
+            if key not in directories:
+                output.mkdir(parents=True, exist_ok=True)
+                stage = Path(
+                    cleanup.enter_context(
+                        tempfile.TemporaryDirectory(prefix=".recipes-", dir=output)
+                    )
+                )
+                unpacked = stage / "unpacked"
+                _extract_recipe_archive(
+                    *key, unpacked, conan, stage=stage, environ=environ
+                )
+                directories[key] = unpacked
+            return directories[key]
+
+        yield unpack
+
+
+def _export_locked_recipes(
+    references: Iterable[str],
+    settings: Settings | SdistRecipeSettings,
+    conan: Conan,
+    archive: RecipeArchive,
+    unpack: Callable[[RecipeArchive], Path],
+    *,
+    label: str | None = None,
+) -> None:
+    """Use bundles first, then the cache or verified original archive, online only."""
+    if settings.mode == "offline":
+        return
     missing = []
     for reference in references:
         name = reference.split("/", 1)[0]
-        if _export_recipe_if_present(
-            conan, settings.recipe_directory / name, reference
-        ):
+        folder = settings.recipe_directory / name
+        saved = folder / "recipe.tgz"
+        try:
+            saved.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError:
+            raise AshibaError(
+                "inspect sdist recipe",
+                f"cannot inspect {saved} for {reference}",
+                "check access to the sdist recipe directory",
+            ) from None
+        else:
+            with _recipe_errors(label, reference):
+                conan.restore_recipe(saved, reference, storage=settings.package_storage)
+            continue
+        if _export_recipe_if_present(conan, folder, reference):
             continue
         if not conan.recipe_cached(reference):
             missing.append(reference)
     if not missing:
-        return references
+        return
     try:
-        settings.output.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(
-            prefix=".recipes-", dir=settings.output
-        ) as temporary:
-            stage = Path(temporary)
-            unpacked = stage / "unpacked"
-            _extract_recipe_archive(
-                recipes.location,
-                recipes.sha256,
-                unpacked,
-                conan,
-                stage=stage,
-                environ=environ,
-            )
-            for reference in missing:
-                name = reference.split("/", 1)[0]
-                folder = unpacked / "recipes" / name
-                if not _export_recipe_if_present(conan, folder, reference):
-                    raise AshibaError(
-                        "locate recipe",
-                        f"no recipe {name} in {folder}",
-                        "provide conanfile.py in the declared archive",
-                    )
+        unpacked = unpack(archive)
+        for reference in missing:
+            name = reference.split("/", 1)[0]
+            folder = unpacked / "recipes" / name
+            if not _export_recipe_if_present(
+                conan, folder, reference, from_archive=True
+            ):
+                raise AshibaError(
+                    "locate recipe",
+                    f"no recipe {name} in {folder}",
+                    "provide conanfile.py in the declared archive",
+                )
     except OSError:
         raise AshibaError(
             "prepare recipes",
             "cannot read the archive or write preparation output",
             "make the archive readable and the preparation output directory writable",
         ) from None
-    return references
 
 
-def _export_recipe_if_present(conan: Conan, folder: Path, reference: str) -> bool:
+def _export_recipe_if_present(
+    conan: Conan, folder: Path, reference: str, *, from_archive: bool = False
+) -> bool:
     conanfile = folder / "conanfile.py"
     # Path.is_file() can hide errors that must stop a fallback to the cache.
     try:
@@ -593,7 +841,8 @@ def _export_recipe_if_present(conan: Conan, folder: Path, reference: str) -> boo
             f"cannot inspect {conanfile}",
             "check access permissions on the recipe file and its parent directories",
         ) from None
-    exported = conan.export_recipe(folder, reference)
+    with _recipe_for_export(folder, reference, from_archive=from_archive) as source:
+        exported = conan.export_recipe(source, reference)
     if exported != reference:
         raise AshibaError(
             "verify recipe revision",

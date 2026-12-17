@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.20.0
+
+- Bundle locked recipe exports from every configured wheel platform that
+  requests inclusion in a single sdist. Report conflicting references for
+  the same bundled recipe name before writing the archive. Explicit
+  `Backend(settings=...)` uses a single setting. When a wrapper selects
+  no recipe names, return the original sdist without reading the lockfile
+  or running Conan.
+- Store each recipe in `ashiba-recipes/<name>/recipe.tgz` using Conan's
+  `cache save --no-source`. Include the locked export, export sources and
+  metadata. Preserve the original contents of files hard-linked to replaced
+  entries. The bytes of the saved recipe and the enclosing sdist can vary
+  between builds.
+- Verify each archive from the finished sdist in an empty Conan home in
+  every mode. Publish the sdist only after the reference, export sources
+  and Conan integrity checks pass.
+- In development and release modes, verify saved recipes before restoring
+  missing recipes or unfetched export sources into the selected cache.
+  Reuse complete entries and stop on conflicts. Offline preparation uses
+  only the prepared cache. Export local source recipes from temporary copies
+  to preserve the original files.
+
+### Migrating projects that use local or bundled recipes
+
+1. For each bundled recipe name, align the recipe declarations and regenerate
+   the locks so every wheel platform that pins that name uses the same
+   complete reference, including the recipe revision. Check platforms with
+   `include-sdist = false` too. A conflict stops sdist creation.
+2. Use ashiba 0.20.0 or later both to create the sdist and to build from
+   the new `ashiba-recipes/<name>/recipe.tgz` layout.
+3. In the `[build-system]` table of `pyproject.toml`, pin a Conan version
+   that supports `conan cache save --no-source` in `requires`, for example
+   `"conan==2.34.0"`.
+4. If an export hook in a checkout reads a shared file such as `../NOTICE`,
+   move the file into `ashiba-recipes/<name>/` and update the hook to read
+   it there. Even with `include-sdist = false`, ashiba exports a temporary
+   copy of that recipe directory without its siblings.
+5. If a local recipe supplies its own `recipe.tgz`, rename the file (for
+   example, to `payload.tgz`), update the recipe's declarations and regenerate
+   the lock. The name `recipe.tgz` is reserved for a saved Conan recipe and
+   cannot coexist with other files in that directory.
+6. Move the consumer's lockfile outside `ashiba-recipes/<name>/` and update
+   the `lockfile` setting to point to its new location. When bundling that
+   recipe, ashiba replaces the entire directory in the sdist.
+7. If a local recipe uses `revision_mode = "scm"`, move it outside
+   `ashiba-recipes/` but keep it in the original Git checkout. Ashiba's
+   temporary copy lacks the Git history Conan needs to determine the revision.
+   Commit the move and run `conan export` on the recipe in the clean checkout.
+   Lock the resulting reference and run preparation with that lockfile and
+   the same Conan home and package storage used for the export.
+
 ## 0.19.0
 
 - Preserve trailing path separators when passing `CONAN_HOME` to Conan,

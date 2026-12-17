@@ -767,12 +767,13 @@ def test_cached_declared_recipes_need_no_authentication_or_archive_download(
     def run(command, **kwargs):
         calls.append(command)
         assert Path(command[0]).stem != "gh", "cached recipes must not authenticate"
-        assert command[1] != "source", "cached recipes must not download"
+        assert command[1] in ("cache", "list"), "only local cache lookups are needed"
+        assert not any(arg.startswith(("-r", "--remote")) for arg in command[2:])
         return real_run(command, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", run)
     assert preparation._export_recipes(settings, conan) == (reference,)
-    assert calls and all(command[1:3] == ["cache", "path"] for command in calls)
+    assert calls
     assert not settings.output.exists()
 
 
