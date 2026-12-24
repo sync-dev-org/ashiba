@@ -17,7 +17,7 @@ requirements and put the wrapper on `backend-path`:
 
 ```toml
 [build-system]
-requires = ["ashiba==0.20.2", "conan==2.34.0"]
+requires = ["ashiba==0.20.3", "conan==2.34.0"]
 build-backend = "backend"
 backend-path = ["_build"]
 
@@ -578,6 +578,26 @@ without a bundled recipe, it uses the exact revision from the Conan cache
 when available. If any names are still missing, ashiba verifies and extracts
 the archive once.
 
+A cached recipe with the locked revision is used without comparing it with the
+archive. Preparation in a reused Conan home can therefore succeed even when the
+archive exports a different revision, while a build with an empty cache stops
+at `verify recipe revision`. After changing the recipe declaration or the
+lockfile, run the `recipes` stage with an empty Conan home and package storage
+to check that they agree:
+
+```sh
+check="$(mktemp -d)"
+ashiba prepare . --purpose cpp --mode development --stage recipes \
+  --conan-home "$check/home" --package-storage "$check/storage" \
+  --output "$check/output"
+```
+
+This retrieves the archive and exports the declared recipes, but does not
+restore binaries or run `conan install`. Set both directories: with only an
+empty Conan home, a configured `package-storage` can still supply cached
+recipes. Repeat the check for each purpose, and on each platform, that selects
+a different recipe declaration or lockfile.
+
 With `Backend()`, sdist creation bundles locked recipe exports under
 `ashiba-recipes/` for every wheel platform with `include-sdist = true`,
 regardless of the build host. If both the base and wheel purpose have a
@@ -807,7 +827,7 @@ for their public sources. Check `restore.json` from `fetch` and
 Install the tools for a standalone C++ project, then prepare its `ashiba.toml`:
 
 ```sh
-uv tool install ashiba==0.20.2
+uv tool install ashiba==0.20.3
 uv tool install conan==2.34.0
 ashiba prepare . --purpose cpp --stage all
 ```

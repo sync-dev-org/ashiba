@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.20.3
+
+- Document how to check that the declared recipe archive and the lockfile
+  agree when a reused Conan cache already holds the locked recipes. The
+  package code is unchanged from 0.20.2.
+
 ## 0.20.2
 
 - Keep Conan failure logs from sdist creation readable at the path shown in
