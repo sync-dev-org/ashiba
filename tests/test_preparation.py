@@ -1806,8 +1806,8 @@ def test_python_added_for_windows_conan_is_absent_from_the_returned_environment(
     monkeypatch.setattr(sys, "executable", str(command))
     launched = []
 
-    def windows_conan(version, output, *, environ=None, executable=None):
-        conan = checked_conan(version, output, environ=environ, executable=executable)
+    def windows_conan(version, output, **kwargs):
+        conan = checked_conan(version, output, **kwargs)
         if os.name != "nt":
             # On POSIX, supply the same boundary result as checked_conan on Windows.
             path = os.pathsep.join([python, conan.environment["PATH"]])

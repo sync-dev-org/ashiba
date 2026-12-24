@@ -17,7 +17,7 @@ requirements and put the wrapper on `backend-path`:
 
 ```toml
 [build-system]
-requires = ["ashiba==0.20.1", "conan==2.34.0"]
+requires = ["ashiba==0.20.2", "conan==2.34.0"]
 build-backend = "backend"
 backend-path = ["_build"]
 
@@ -807,7 +807,7 @@ for their public sources. Check `restore.json` from `fetch` and
 Install the tools for a standalone C++ project, then prepare its `ashiba.toml`:
 
 ```sh
-uv tool install ashiba==0.20.1
+uv tool install ashiba==0.20.2
 uv tool install conan==2.34.0
 ashiba prepare . --purpose cpp --stage all
 ```
@@ -964,10 +964,11 @@ Exit codes are `0` for success, `1` for a settings or preparation failure, and
 next action.
 
 When a Conan operation below fails, ashiba can record standard output and
-standard error as UTF-8 under the preparation output directory and include
-the log path in the error.
+standard error as UTF-8 and include the log path in the error. For preparation,
+wheel builds, and editable builds, logs are under the preparation output directory.
+During sdist creation, logs are under a dedicated system temporary directory.
 
-| Failed operation | Log file relative to the output directory |
+| Failed operation | Log file relative to the output or temporary directory |
 |---|---|
 | Dependency installation (`conan install`) | `logs/install-dependencies.log` |
 | Build tool binary check (`conan graph info`) | `logs/check-build-tool-binaries.log` |
@@ -980,8 +981,12 @@ the log path in the error.
 An expected cache miss or an absent optional export sources directory
 does not produce a log. When checking a bundled recipe in an isolated Conan
 home, ashiba checks that command's authentication inputs and writes eligible
-logs to the same preparation output directory. The sdist creation hook uses
-a temporary output directory and removes it, including its logs, on exit.
+logs to the same location as other recipe operations. The sdist creation hook
+removes its working files on exit. If a Conan failure was recorded, the log
+and its parent directories remain in the system temporary directory at the
+path reported in the error, even if cleanup of working files fails. Working
+files that could not be removed may remain. If no log was recorded, the hook
+removes all its temporary directories.
 
 Each file contains the last recorded failure for that operation, with standard
 output followed by standard error. Read the log for Conan's explanation, then

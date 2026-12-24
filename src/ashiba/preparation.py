@@ -217,7 +217,11 @@ def _conan_paths(
 
 
 def _checked_conan_for_home(
-    settings: Settings | SdistRecipeSettings, environment: dict[str, str], home: str
+    settings: Settings | SdistRecipeSettings,
+    environment: dict[str, str],
+    home: str,
+    *,
+    log_directory: Path | None = None,
 ) -> Conan:
     environment["CONAN_HOME"] = home
     conan = checked_conan(
@@ -225,6 +229,7 @@ def _checked_conan_for_home(
         settings.output,
         environ=environment,
         executable=settings.conan_executable,
+        log_directory=log_directory,
     )
     actual = conan.effective_home()
     action = "align conan-home, ASHIBA_CONAN_HOME, CONAN_HOME and .conanrc, then retry"
@@ -447,13 +452,17 @@ _ExtractRecipe = Callable[[str], Path]
 
 def prepare_sdist_recipes(
     settings: SdistRecipeSettings,
+    *,
+    log_directory: Path | None = None,
 ) -> tuple[Mapping[str, Path], Callable[[_ExtractRecipe], None]]:
     """Save one archive per name and retain its lock to check the finished tar."""
     references = _sdist_references(settings)
     environment = dict(os.environ)
     try:
         home, storage = _conan_paths(settings, environment)
-        conan = _checked_conan_for_home(settings, environment, home)
+        conan = _checked_conan_for_home(
+            settings, environment, home, log_directory=log_directory
+        )
         conan.require_recipe_save(settings.conan_version)
         storage = conan.configure_cache(storage, remote_binaries=None)
         settings = replace(settings, package_storage=storage)
@@ -465,7 +474,9 @@ def prepare_sdist_recipes(
     targets = (settings.platform,) + tuple(
         label for label in settings.recipe_archives if label != settings.platform
     )
-    with _recipe_archives(conan, settings.output, environment) as unpack:
+    with _recipe_archives(
+        conan, settings.output, environment, ignore_cleanup_errors=True
+    ) as unpack:
         for label in targets:
             pending = {}
             for reference in references[label]:
@@ -497,7 +508,7 @@ def prepare_sdist_recipes(
 
 @contextmanager
 def _recipe_errors(label: str | None, reference: str) -> Iterator[None]:
-    """Keep diagnostics independent of the hook's temporary output and logs."""
+    """Identify the locked recipe while preserving the failure reason."""
     try:
         yield
     except AshibaError as error:
@@ -520,7 +531,7 @@ def _recipe_errors(label: str | None, reference: str) -> Iterator[None]:
 
 @contextmanager
 def _recipe_for_export(
-    folder: Path, reference: str, *, from_archive: bool
+    folder: Path, reference: str, *, from_archive: bool, work_directory: Path | None
 ) -> Iterator[Path]:
     """Give Conan a disposable input, preserving the layout used by the reader."""
     if from_archive:
@@ -529,7 +540,11 @@ def _recipe_for_export(
         yield folder
         return
     try:
-        with tempfile.TemporaryDirectory(prefix="ashiba-export-") as temporary:
+        with tempfile.TemporaryDirectory(
+            prefix="ashiba-export-",
+            dir=work_directory,
+            ignore_cleanup_errors=work_directory is not None,
+        ) as temporary:
             # Hooks may use the folder name, read relative paths or move files.
             # Keep both enclosing directories private to this export.
             copy = Path(temporary) / folder.parent.name / folder.name
@@ -745,7 +760,11 @@ def _export_recipes(
 
 @contextmanager
 def _recipe_archives(
-    conan: Conan, output: Path, environ: Mapping[str, str] | None
+    conan: Conan,
+    output: Path,
+    environ: Mapping[str, str] | None,
+    *,
+    ignore_cleanup_errors: bool = False,
 ) -> Iterator[Callable[[RecipeArchive], Path]]:
     """Unpack each requested, verified archive once for the lifetime of the exports."""
     directories = {}
@@ -757,7 +776,11 @@ def _recipe_archives(
                 output.mkdir(parents=True, exist_ok=True)
                 stage = Path(
                     cleanup.enter_context(
-                        tempfile.TemporaryDirectory(prefix=".recipes-", dir=output)
+                        tempfile.TemporaryDirectory(
+                            prefix=".recipes-",
+                            dir=output,
+                            ignore_cleanup_errors=ignore_cleanup_errors,
+                        )
                     )
                 )
                 unpacked = stage / "unpacked"
@@ -801,7 +824,14 @@ def _export_locked_recipes(
             with _recipe_errors(label, reference):
                 conan.restore_recipe(saved, reference, storage=settings.package_storage)
             continue
-        if _export_recipe_if_present(conan, folder, reference):
+        if _export_recipe_if_present(
+            conan,
+            folder,
+            reference,
+            work_directory=settings.output
+            if isinstance(settings, SdistRecipeSettings)
+            else None,
+        ):
             continue
         if not conan.recipe_cached(reference):
             missing.append(reference)
@@ -829,7 +859,12 @@ def _export_locked_recipes(
 
 
 def _export_recipe_if_present(
-    conan: Conan, folder: Path, reference: str, *, from_archive: bool = False
+    conan: Conan,
+    folder: Path,
+    reference: str,
+    *,
+    from_archive: bool = False,
+    work_directory: Path | None = None,
 ) -> bool:
     conanfile = folder / "conanfile.py"
     # Path.is_file() can hide errors that must stop a fallback to the cache.
@@ -843,7 +878,9 @@ def _export_recipe_if_present(
             f"cannot inspect {conanfile}",
             "check access permissions on the recipe file and its parent directories",
         ) from None
-    with _recipe_for_export(folder, reference, from_archive=from_archive) as source:
+    with _recipe_for_export(
+        folder, reference, from_archive=from_archive, work_directory=work_directory
+    ) as source:
         exported = conan.export_recipe(source, reference)
     if exported != reference:
         raise AshibaError(

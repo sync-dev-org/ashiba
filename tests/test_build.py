@@ -1,6 +1,7 @@
 """Consumer wrappers prepare native dependencies once before the wheel backend."""
 
 import email
+import errno
 import hashlib
 import importlib.util
 import io
@@ -34,6 +35,15 @@ def assert_environment_restored(previous):
         if os.environ.get(name) != previous.get(name)
     )
     assert changed == []
+
+
+@pytest.fixture(autouse=True)
+def sdist_temp(tmp_path, monkeypatch):
+    """Keep each hook's retained failure logs in the test's temporary directory."""
+    root = tmp_path / "t"
+    root.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(root))
+    return root
 
 
 @pytest.fixture
@@ -5103,6 +5113,231 @@ def test_recipe_cache_logs_follow_the_home_used_by_the_failed_command(
         assert log.read_text(encoding="utf-8") == "sample out\nsample err"
 
 
+def retained_sdist_log(error, temporary, name, *, cleanup_failed=False):
+    assert "Conan output is in " in error.reason
+    log = Path(error.reason.split("Conan output is in ", 1)[1])
+    assert log.is_file()
+    assert log.name == name and log.is_relative_to(temporary)
+    if not cleanup_failed:
+        assert all(path == log or path in log.parents for path in temporary.rglob("*"))
+    return log.read_text(encoding="utf-8")
+
+
+@pytest.fixture
+def sdist_export_requires_notice(project, recipe_project, tmp_path, monkeypatch):
+    """Seed a locked recipe whose source archive lacks a file required by export."""
+    conan, reference, _, archive = recipe_project
+    recipe = tmp_path / "recipes" / "sdk"
+    (recipe.parent / "NOTICE").write_text("outside the archive\n")
+    with (recipe / "conanfile.py").open("a") as file:
+        file.write(
+            "    def export(self):\n"
+            "        from pathlib import Path\n"
+            "        import os, shutil\n"
+            '        notice = Path(self.recipe_folder).parent / "NOTICE"\n'
+            "        if not notice.exists():\n"
+            '            os.write(1, b"fixture stdout\\n")\n'
+            '            os.write(2, b"fixture stderr\\n")\n'
+            '        shutil.copyfile(notice, Path(self.export_folder) / "NOTICE")\n'
+        )
+    locked = conan.export_recipe(recipe, reference)
+    (project / "conan.lock").write_text(json.dumps({"requires": [locked]}))
+    previous_digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    with tarfile.open(archive, "w:gz") as package:
+        package.add(recipe, arcname="recipes/sdk")
+    config = project / "pyproject.toml"
+    config.write_text(
+        config.read_text().replace(
+            previous_digest, hashlib.sha256(archive.read_bytes()).hexdigest()
+        )
+    )
+    # With no explicit Conan home, the hook must also clean its private cache.
+    monkeypatch.delenv("CONAN_HOME", raising=False)
+    monkeypatch.setenv("ASHIBA_MODE", "development")
+    return conan.environment["CONAN_HOME"]
+
+
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.req("SP-ASHIBA-040")
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-034")
+def test_sdist_retains_log_of_failed_recipe_export(
+    project, sdist_export_requires_notice, tmp_path, sdist_temp
+):
+    """A failed real export leaves both streams readable after the hook exits."""
+    before = set(project.rglob("*")), recipe_snapshot(project)
+    output = tmp_path / "sdist"
+    with pytest.raises(AshibaError) as caught:
+        build.Backend().build_sdist(output)
+    assert "export recipe" in str(caught.value)
+    assert "read the Conan log" in caught.value.next_action
+    contents = retained_sdist_log(caught.value, sdist_temp, "export-recipe.log")
+    assert "fixture stdout" in contents and "fixture stderr" in contents
+    assert "NOTICE" in contents
+    assert not list(output.glob("*.tar.gz"))
+    assert before == (set(project.rglob("*")), recipe_snapshot(project))
+
+
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.req("SP-ASHIBA-040")
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-034")
+@pytest.mark.parametrize("command", ["export", "export-local", "restore"])
+def test_sdist_logged_failure_survives_cleanup_error(
+    project, sdist_export_requires_notice, tmp_path, monkeypatch, sdist_temp, command
+):
+    """A locked working file cannot hide the Conan failure or its completed log."""
+    if command == "restore":
+        monkeypatch.setenv("CONAN_HOME", sdist_export_requires_notice)
+        monkeypatch.setenv("ASHIBA_MODE", "offline")
+    elif command == "export-local":
+        shutil.copytree(tmp_path / "recipes/sdk", project / "ashiba-recipes/sdk")
+    exporting = command.startswith("export")
+    log_name = "export-recipe.log" if exporting else "cache-restore.log"
+    # The first failure is inside the unpacked archive or isolated restore home.
+    blocked_file = "not-exported.txt" if exporting else "recipe.tgz"
+    run = subprocess.run
+    unlink = os.unlink
+    attempts = []
+
+    def fail_restore(args, **kwargs):
+        if args[1:3] == ["cache", "restore"]:
+            result = run(args, **kwargs)
+            assert result.returncode == 0
+            return subprocess.CompletedProcess(args, 1, "sample out", "sample err")
+        return run(args, **kwargs)
+
+    def deny_unlink(path, *args, **kwargs):
+        if Path(os.fsdecode(path)).name == blocked_file and any(
+            sdist_temp.glob(f"ashiba-sdist-*/logs/{log_name}")
+        ):
+            attempts.append(path)
+            raise PermissionError(errno.EACCES, "fixture locked working file", path)
+        return unlink(path, *args, **kwargs)
+
+    before = set(project.rglob("*")), recipe_snapshot(project)
+    output = tmp_path / "sdist"
+    with monkeypatch.context() as context:
+        if command == "restore":
+            context.setattr(subprocess, "run", fail_restore)
+        context.setattr(os, "unlink", deny_unlink)
+        with pytest.raises(AshibaError) as caught:
+            build.Backend().build_sdist(output)
+    assert attempts
+    error = caught.value
+    operation = "export recipe" if exporting else "restore sdist recipe"
+    assert operation in str(error)
+    assert error.next_action
+    contents = retained_sdist_log(error, sdist_temp, log_name, cleanup_failed=True)
+    if exporting:
+        assert "fixture stdout" in contents and "fixture stderr" in contents
+    else:
+        assert contents == "sample out\nsample err"
+    assert not list(output.glob("*.tar.gz"))
+    assert before == (set(project.rglob("*")), recipe_snapshot(project))
+
+
+@pytest.mark.req("SP-ASHIBA-040")
+@pytest.mark.req("SP-ASHIBA-012")
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-034")
+def test_sdist_removes_log_when_writing_it_fails(
+    project, sdist_export_requires_notice, tmp_path, sdist_temp, monkeypatch
+):
+    """An incomplete log is removed and the original command failure is reported."""
+    write_text = Path.write_text
+    attempted = []
+
+    def fail_write(path, *args, **kwargs):
+        if path.name == "export-recipe.log":
+            write_text(path, "incomplete log", encoding="utf-8")
+            attempted.append(path)
+            raise OSError(errno.ENOSPC, "fixture log write failure")
+        return write_text(path, *args, **kwargs)
+
+    before = set(project.rglob("*")), recipe_snapshot(project)
+    output = tmp_path / "sdist"
+    monkeypatch.setattr(Path, "write_text", fail_write)
+    with pytest.raises(AshibaError) as caught:
+        build.Backend().build_sdist(output)
+    assert len(attempted) == 1
+    error = caught.value
+    assert "export recipe" in str(error) and "cannot write log" in error.reason
+    assert str(attempted[0]) in error.reason
+    assert "make the log directory writable" in error.next_action
+    assert not attempted[0].exists()
+    assert not list(sdist_temp.iterdir())
+    assert not list(output.glob("*.tar.gz"))
+    assert before == (set(project.rglob("*")), recipe_snapshot(project))
+
+
+@pytest.mark.req("SP-ASHIBA-040")
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-034")
+@pytest.mark.parametrize("command", ["save", "restore"])
+@pytest.mark.parametrize("credentials", [False, True], ids=["anonymous", "auth"])
+def test_sdist_retains_only_eligible_cache_failure_log(
+    recipe_bundle, project, tmp_path, monkeypatch, sdist_temp, command, credentials
+):
+    """Cache failures preserve only recorded logs, with no unpublished sdist."""
+    monkeypatch.setenv("ASHIBA_MODE", "offline")
+    run = subprocess.run
+    failures = []
+
+    def fail_cache_command(args, **kwargs):
+        if args[1:3] == ["cache", command] and "--help" not in args:
+            home = Path(kwargs["env"]["CONAN_HOME"])
+            if credentials:
+                (home / "credentials.json").write_text("{}")
+            failures.append(command)
+            return subprocess.CompletedProcess(args, 1, "sample out", "sample err")
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fail_cache_command)
+    before = set(project.rglob("*")), recipe_snapshot(project)
+    output = tmp_path / "sdist"
+    with pytest.raises(AshibaError) as caught:
+        build.Backend().build_sdist(output)
+    assert failures == [command]
+    error = caught.value
+    assert f"{command} sdist recipe" in error.reason
+    assert "sample" not in str(error)
+    if credentials:
+        assert ".log" not in str(error)
+        assert not list(sdist_temp.iterdir())
+    else:
+        contents = retained_sdist_log(error, sdist_temp, f"cache-{command}.log")
+        assert contents == "sample out\nsample err"
+    assert not list(output.glob("*.tar.gz"))
+    assert before == (set(project.rglob("*")), recipe_snapshot(project))
+
+
+@pytest.mark.req("SP-ASHIBA-018")
+@pytest.mark.req("SP-ASHIBA-034")
+@pytest.mark.req("SP-ASHIBA-040")
+@pytest.mark.parametrize("invalid_lock", [False, True], ids=["success", "pre-conan"])
+def test_sdist_cleans_workspace_without_a_failure_log(
+    recipe_bundle, project, tmp_path, monkeypatch, sdist_temp, invalid_lock
+):
+    """A successful hook or an invalid lock leaves no temporary directory."""
+    monkeypatch.setenv("ASHIBA_MODE", "offline")
+    if invalid_lock:
+        (project / "conan.lock").write_text("{}")
+    before = set(project.rglob("*")), recipe_snapshot(project)
+    calls = observe_processes(monkeypatch)
+    output = tmp_path / "sdist"
+    if invalid_lock:
+        with pytest.raises(AshibaError, match="locked revision"):
+            build.Backend().build_sdist(output)
+        assert not calls
+        assert not list(output.glob("*.tar.gz"))
+    else:
+        name = build.Backend().build_sdist(output)
+        assert (output / name).is_file()
+    assert not list(sdist_temp.iterdir())
+    assert before == (set(project.rglob("*")), recipe_snapshot(project))
+
+
 @pytest.mark.req("SP-ASHIBA-040")
 @pytest.mark.req("SP-ASHIBA-051")
 @pytest.mark.parametrize("occupied", [False, True], ids=["empty", "occupied"])
@@ -5456,6 +5691,7 @@ def test_cache_save_has_private_temporary_storage(
     shared = tmp_path / "shared"
     shared.mkdir()
     monkeypatch.setenv("TMPDIR", str(shared))
+    monkeypatch.setattr(tempfile, "tempdir", str(shared))
     run = subprocess.run
     saves = []
 

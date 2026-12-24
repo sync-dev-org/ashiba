@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.20.2
+
+- Keep Conan failure logs from sdist creation readable at the path shown in
+  the error after the hook exits. Remove temporary recipe archives, Conan
+  homes, and other working files.
+
 ## 0.20.1
 
 - Preserve trailing path separators when passing a Conan home selected through

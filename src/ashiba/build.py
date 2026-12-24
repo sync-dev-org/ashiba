@@ -82,6 +82,25 @@ def _environment(values: Mapping[str, str] | None = None) -> Iterator[None]:
         os.environ.update(previous)
 
 
+@contextmanager
+def _sdist_directories() -> Iterator[tuple[Path, Path]]:
+    """Remove the working tree, keeping only the recorded failure logs."""
+    directory = TemporaryDirectory(prefix="ashiba-sdist-", delete=False)
+    logs = Path(directory.name) / "logs"
+    keep_logs = False
+    try:
+        with TemporaryDirectory(
+            dir=directory.name, ignore_cleanup_errors=True
+        ) as temporary:
+            yield Path(temporary), logs
+    except AshibaError:
+        keep_logs = logs.is_dir() and any(logs.iterdir())
+        raise
+    finally:
+        if not keep_logs:
+            directory.cleanup()
+
+
 def _config(config_settings: _Config | None) -> dict[str, str | list[str]]:
     # scikit-build-core accepts both names. Normalize aliases before overriding a
     # native-tool setting, including one explicitly supplied by the frontend.
@@ -510,12 +529,12 @@ class Backend:
         )
 
     def build_sdist(self, sdist_directory, config_settings=None):
-        with _environment(), TemporaryDirectory(prefix="ashiba-sdist-") as temporary:
+        with _environment(), _sdist_directories() as (temporary, logs):
             config = _config(config_settings)
             delegate = _delegate()
-            bundle = self._sdist_recipes(config, Path(temporary))
+            bundle = self._sdist_recipes(config, temporary, log_directory=logs)
             output = Path(sdist_directory)
-            original = output if bundle is None else Path(temporary) / "original"
+            original = output if bundle is None else temporary / "original"
             name = delegate.build_sdist(str(original), config)
             if bundle is not None:
                 recipe_directory, archives, verify = bundle
@@ -525,7 +544,7 @@ class Backend:
             return name
 
     def _sdist_recipes(
-        self, config: _Config, output: Path
+        self, config: _Config, output: Path, *, log_directory: Path | None = None
     ) -> (
         tuple[Path, Mapping[str, Path], Callable[[Callable[[str], Path]], None]] | None
     ):
@@ -538,7 +557,7 @@ class Backend:
             settings = SdistRecipeSettings.from_explicit(explicit, output=output)
         if settings is None:
             return None
-        archives, verify = prepare_sdist_recipes(settings)
+        archives, verify = prepare_sdist_recipes(settings, log_directory=log_directory)
         return settings.recipe_directory, archives, verify
 
 
@@ -594,7 +613,9 @@ def _bundle_recipes(
     try:
         relative = recipe_directory.relative_to(Path.cwd())
         output.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(prefix=".ashiba-sdist-", dir=output) as temporary:
+        with TemporaryDirectory(
+            prefix=".ashiba-sdist-", dir=output, ignore_cleanup_errors=True
+        ) as temporary:
             replacement = Path(temporary) / archive.name
             with tarfile.open(archive) as original:
                 members = original.getmembers()
@@ -650,6 +671,10 @@ def _bundle_recipes(
                     )
                 )
             replacement.replace(output / archive.name)
+        # A successful verification still requires the output staging area to
+        # be removed. On failure the original diagnostic must reach the caller.
+        if Path(temporary).exists():
+            shutil.rmtree(temporary)
     except (OSError, ValueError, tarfile.TarError, StopIteration, IndexError):
         raise AshibaError(
             "bundle sdist recipes",

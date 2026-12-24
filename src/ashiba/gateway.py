@@ -14,7 +14,8 @@ import tarfile
 import tempfile
 import zlib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 
@@ -236,7 +237,14 @@ def _command_failure(
         return AshibaError(operation, "external command failed", next_action)
     try:
         failure_log.parent.mkdir(parents=True, exist_ok=True)
-        failure_log.write_text(result.stdout + "\n" + result.stderr, encoding="utf-8")
+        try:
+            failure_log.write_text(
+                result.stdout + "\n" + result.stderr, encoding="utf-8"
+            )
+        except OSError:
+            with suppress(OSError):
+                failure_log.unlink(missing_ok=True)
+            raise
     except OSError:
         return AshibaError(
             operation,
@@ -529,6 +537,13 @@ class Conan:
     environment: Mapping[str, str]
     _output: Path
     _cwd: Path | None = None
+    # A separate log directory is used by sdist creation, whose caller owns
+    # cleanup of the enclosing temporary workspace.
+    _log_directory: Path | None = None
+
+    def _failure_log(self, name: str) -> Path:
+        directory = self._log_directory or self._output / "logs"
+        return directory / name
 
     @staticmethod
     def validate_home(home: str | Path, source: str) -> None:
@@ -879,7 +894,7 @@ class Conan:
             self.environment,
             operation,
             action,
-            failure_log=self._output / "logs" / "check-build-tool-binaries.log",
+            failure_log=self._failure_log("check-build-tool-binaries.log"),
         )
         try:
             nodes = _json_result(result, operation, action)["graph"]["nodes"].values()
@@ -986,7 +1001,7 @@ class Conan:
             self.environment,
             operation,
             action,
-            self._output / "logs" / "cache-path.log",
+            self._failure_log("cache-path.log"),
             cwd=self._cwd,
         )
 
@@ -1002,7 +1017,7 @@ class Conan:
             operation,
             action,
             cwd=self._cwd,
-            failure_log=self._output / "logs" / "cache-path.log",
+            failure_log=self._failure_log("cache-path.log"),
         )
         folder = Path(result.stdout.strip())
         if not result.stdout.strip() or not (folder / "conanfile.py").is_file():
@@ -1030,7 +1045,7 @@ class Conan:
             self.environment,
             f"check Conan {version} cache save",
             action,
-            failure_log=self._output / "logs" / "cache-save.log",
+            failure_log=self._failure_log("cache-save.log"),
         )
         if "--no-source" not in result.stdout.split():
             raise AshibaError(
@@ -1050,7 +1065,9 @@ class Conan:
         # A package list can name just the locked recipe, without any packages.
         recipe, revision = reference.split("#", 1)
         listing = {"Local Cache": {recipe: {"revisions": {revision: {}}}}}
-        with tempfile.TemporaryDirectory(dir=self._output) as temporary:
+        with tempfile.TemporaryDirectory(
+            dir=self._output, ignore_cleanup_errors=self._log_directory is not None
+        ) as temporary:
             path = Path(temporary) / "recipe.json"
             path.write_text(json.dumps(listing), encoding="utf-8")
             _execute(
@@ -1059,7 +1076,7 @@ class Conan:
                 operation,
                 action,
                 cwd=self._cwd,
-                failure_log=self._output / "logs" / "check-recipe-integrity.log",
+                failure_log=self._failure_log("check-recipe-integrity.log"),
             )
         # The first line is an export timestamp, independent of the revision.
         manifest = (export / "conanmanifest.txt").read_bytes().splitlines()[1:]
@@ -1101,7 +1118,7 @@ class Conan:
             },
             "save sdist recipe",
             "check the locked recipe and temporary directory",
-            failure_log=self._output / "logs" / "cache-save.log",
+            failure_log=self._failure_log("cache-save.log"),
         )
         return archive
 
@@ -1116,7 +1133,7 @@ class Conan:
             operation,
             action,
             cwd=self._cwd,
-            failure_log=self._output / "logs" / "cache-restore.log",
+            failure_log=self._failure_log("cache-restore.log"),
         )
         try:
             listing = _json_result(result, operation, action)
@@ -1147,19 +1164,20 @@ class Conan:
                 "expected only a regular recipe.tgz",
                 "provide a single saved recipe in the sdist",
             )
-        with tempfile.TemporaryDirectory(dir=self._output) as temporary:
+        with tempfile.TemporaryDirectory(
+            dir=self._output, ignore_cleanup_errors=self._log_directory is not None
+        ) as temporary:
             stage = Path(temporary)
             archive = shutil.copyfile(source, stage / "recipe.tgz")
             folder = _inspect_recipe_archive(archive, reference)
             environment = _temporary_conan_environment(stage, self.environment)
-            isolated = Conan(
-                self.executable,
-                {
+            isolated = replace(
+                self,
+                environment={
                     k: v
                     for k, v in environment.items()
                     if not _is_conan_login_variable(k)
                 },
-                self._output,
                 _cwd=stage,
             )
             expected = isolated._restore_recipe(archive, reference, folder)
@@ -1212,7 +1230,7 @@ class Conan:
             self.environment,
             "export recipe",
             action,
-            failure_log=self._output / "logs" / "export-recipe.log",
+            failure_log=self._failure_log("export-recipe.log"),
         )
         try:
             exported = json.loads(result.stdout)["reference"]
@@ -1309,6 +1327,7 @@ def checked_conan(
     environ: Mapping[str, str] | None = None,
     executable: Path | None = None,
     executable_label: str = "conan-executable override",
+    log_directory: Path | None = None,
 ) -> Conan:
     """Check the exact CLI pin, with an output-local home when HOME is unwritable."""
     environment = _dependency_environment(os.environ if environ is None else environ)
@@ -1366,4 +1385,9 @@ def checked_conan(
             f"Conan CLI does not match pinned version {version}",
             action,
         )
-    return Conan(command, MappingProxyType(environment), output.resolve())
+    return Conan(
+        command,
+        MappingProxyType(environment),
+        output.resolve(),
+        _log_directory=log_directory.resolve() if log_directory is not None else None,
+    )
