@@ -17,7 +17,7 @@ requirements and put the wrapper on `backend-path`:
 
 ```toml
 [build-system]
-requires = ["ashiba==0.20.3", "conan==2.34.0"]
+requires = ["ashiba==0.21.0", "conan==2.34.0"]
 build-backend = "backend"
 backend-path = ["_build"]
 
@@ -827,7 +827,7 @@ for their public sources. Check `restore.json` from `fetch` and
 Install the tools for a standalone C++ project, then prepare its `ashiba.toml`:
 
 ```sh
-uv tool install ashiba==0.20.3
+uv tool install ashiba==0.21.0
 uv tool install conan==2.34.0
 ashiba prepare . --purpose cpp --stage all
 ```

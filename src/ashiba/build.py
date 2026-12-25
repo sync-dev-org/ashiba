@@ -389,8 +389,8 @@ class Backend:
                 pyproject = tomllib.load(stream)
             reader = SettingsReader(pyproject, config, state=kind)
             native = reader.settings
-            # Preserve the public hook's checks before its private core:
-            # scikit-build-core 1.1.2 build/wheel.py:238-250.
+            # Preserve the settings checks in scikit-build-core 1.2.1's
+            # build/wheel.py::_build_wheel_impl before calling its private core.
             setup_logging(native.logging.level)
             reader.validate_may_exit()
             if native.fail:
@@ -402,9 +402,11 @@ class Backend:
                 )
             native.wheel.platlib = get_targetlib(native) == "platlib"
             native.wheel.cmake = native.sdist.cmake = False
-            # scikit-build-core 1.1.2: private _build_wheel_impl_impl in
-            # build/wheel.py:309-511 consumes resolved settings and returns
-            # dist-info without re-evaluating overrides.
+            # The reader resolves dynamic metadata on its own copy. Pass the
+            # resolved entries through pyproject, which both 1.1 and 1.2 read.
+            pyproject.setdefault("tool", {})["dynamic-metadata"] = (
+                reader.dynamic_metadata
+            )
             return _build_wheel_impl_impl(
                 None,
                 str(metadata_directory),

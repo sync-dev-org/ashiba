@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.21.0
+
+- Allow consumer build environments to install scikit-build-core 1.2.
+- Apply config-setting overrides to dynamic metadata in the wheel and editable
+  metadata hooks so their `METADATA` matches the built wheel.
+
 ## 0.20.3
 
 - Document how to check that the declared recipe archive and the lockfile

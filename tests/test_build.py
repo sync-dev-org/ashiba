@@ -17,9 +17,11 @@ import tarfile
 import tempfile
 import zipfile
 from dataclasses import replace
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
+from packaging.version import Version
 from scikit_build_core import build as delegate
 
 from ashiba import build, cli
@@ -636,7 +638,7 @@ def test_requirements_ignore_native_tool_environment_and_restore_caller(
 @pytest.mark.parametrize("name", ["wheel", "editable", "sdist"])
 @pytest.mark.parametrize("value", [None, "false", "true"])
 def test_requirements_backend_failure_restores_native_tool_environment(
-    project, monkeypatch, name, value
+    project, monkeypatch, capsys, name, value
 ):
     """A real backend failure restores both caller flags, including absent values."""
     for variable in ("SKBUILD_WHEEL_CMAKE", "SKBUILD_SDIST_CMAKE"):
@@ -645,11 +647,15 @@ def test_requirements_backend_failure_restores_native_tool_environment(
         else:
             monkeypatch.setenv(variable, value)
     previous = dict(os.environ)
-    with pytest.raises(KeyError, match="fixture_missing_build_requirement"):
+    with pytest.raises((KeyError, SystemExit)) as error:
         getattr(build, "get_requires_for_build_" + name)(
             {"build.requires": ["{fixture_missing_build_requirement}"]}
         )
     assert_environment_restored(previous)
+    assert (
+        "fixture_missing_build_requirement"
+        in str(error.value) + capsys.readouterr().err
+    )
 
 
 @pytest.mark.req("SP-ASHIBA-005")
@@ -1816,6 +1822,41 @@ def test_prepared_metadata_matches_built_wheel(
 
 
 @pytest.mark.req("SP-ASHIBA-016")
+@pytest.mark.skipif(
+    Version(version("scikit-build-core")) < Version("1.2"),
+    reason="scikit-build-core 1.1 lacks config-setting overrides for metadata",
+)
+@pytest.mark.parametrize("kind", ["wheel", "editable"])
+def test_prepared_metadata_matches_config_setting_override(
+    native_project, tmp_path, kind
+):
+    """Both metadata hooks agree with a build using the same summary override."""
+    pyproject = native_project / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text().replace(
+            'version = "1.0"', 'version = "1.0"\ndynamic = ["description"]'
+        )
+        + '\n[tool.scikit-build.config-setting]\n"fixture.summary" = {}\n'
+        "\n[[tool.dynamic-metadata]]\n"
+        'provider = "scikit_build_core.metadata.template"\n'
+        'field = "description"\nresult = "static"\n'
+        "[tool.dynamic-metadata.tool.scikit-build.config-setting]\n"
+        'result = "fixture.summary"\n'
+    )
+    config = {"fixture.summary": "from-config"}
+
+    directory = tmp_path / "metadata"
+    name = getattr(build, "prepare_metadata_for_build_" + kind)(directory, config)
+    dist = tmp_path / "dist"
+    wheel_name = getattr(build, "build_" + kind)(dist, config)
+    with zipfile.ZipFile(dist / wheel_name) as wheel:
+        built_metadata = wheel.read(f"{name}/METADATA")
+
+    assert email.message_from_bytes(built_metadata)["Summary"] == "from-config"
+    assert (directory / name / "METADATA").read_bytes() == built_metadata
+
+
+@pytest.mark.req("SP-ASHIBA-016")
 @pytest.mark.parametrize("kind", ["wheel", "editable"])
 @pytest.mark.parametrize(
     ("config", "diagnostic"),
@@ -1947,7 +1988,7 @@ else:
 @pytest.mark.req("SP-ASHIBA-004")
 @pytest.mark.req("SP-ASHIBA-047")
 def test_wheel_metadata_limits_scikit_build_core_to_the_tested_minor(tmp_path):
-    """ashiba's wheel brings only the scikit-build-core minor ashiba is tested with."""
+    """ashiba's wheel declares the range of tested scikit-build-core minors."""
     root = Path(__file__).resolve().parents[1]
     uv = os.environ.get("UV") or shutil.which("uv")
     assert uv, "the development environment is created with uv"
@@ -1968,7 +2009,7 @@ def test_wheel_metadata_limits_scikit_build_core_to_the_tested_minor(tmp_path):
     for requirement in metadata.get_all("Requires-Dist", []):
         name, specifier = re.fullmatch(r"([\w.-]+)(.*)", requirement).groups()
         requirements[name] = sorted(specifier.split(","))
-    assert requirements.get("scikit-build-core") == ["<1.2", ">=1.1"]
+    assert requirements.get("scikit-build-core") == ["<1.3", ">=1.1"]
 
 
 @pytest.mark.req("SP-ASHIBA-011")
