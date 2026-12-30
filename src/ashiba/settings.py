@@ -241,9 +241,14 @@ class SdistRecipeSettings:
     conan_home: Path | None
     package_storage: Path | None
     conan_executable: Path | None = None
+    _platform_remotes: Mapping[str, object] = field(kw_only=True, repr=False)
     _conan_home_spelling: tuple[Path, str] | None = field(
         default=None, kw_only=True, repr=False, compare=False
     )
+
+    def remotes_for(self, platform: str) -> tuple[str, ...]:
+        """Validate the target's remote names when its recipe needs a download."""
+        return _remote_names(self._platform_remotes[platform])
 
     @classmethod
     def from_explicit(cls, settings: Settings | None, *, output: Path) -> Self | None:
@@ -271,6 +276,7 @@ class SdistRecipeSettings:
             conan_home=settings.conan_home,
             package_storage=settings.package_storage,
             conan_executable=settings.conan_executable,
+            _platform_remotes=MappingProxyType({label: list(settings.remotes)}),
             _conan_home_spelling=settings._conan_home_spelling,
         )
 
@@ -376,6 +382,12 @@ def load_sdist_recipe_settings(
             mode=_mode(values),
             output=output,
             conan_home=conan_home,
+            _platform_remotes=MappingProxyType(
+                {
+                    name: targets[name].get("remotes", ["conancenter"])
+                    for name in recipes
+                }
+            ),
             _conan_home_spelling=conan_home_spelling,
             package_storage=_optional_path(
                 values, "package-storage", root, "directory"

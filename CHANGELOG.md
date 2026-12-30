@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.22.0
+
+- Refetch missing Conan recipe export sources from the declared wheel-platform
+  remotes when building an sdist in development or release mode. Offline sdist
+  builds now require the cached export sources directory, even when empty.
+  If it is missing, select a complete cache or retry in development mode.
+- Restore missing export sources from complete bundled recipes when preparing
+  an extracted sdist in development or release mode.
+
 ## 0.21.0
 
 - Allow consumer build environments to install scikit-build-core 1.2.

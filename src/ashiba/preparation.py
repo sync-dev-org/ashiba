@@ -495,7 +495,14 @@ def prepare_sdist_recipes(
                 raise _sdist_error(label, error) from None
             for name, reference in pending.items():
                 with _recipe_errors(label, reference):
-                    archives[name] = conan.save_recipe(reference)
+                    archives[name] = conan.save_recipe(
+                        reference,
+                        remotes=(
+                            None
+                            if settings.mode == "offline"
+                            else lambda label=label: settings.remotes_for(label)
+                        ),
+                    )
                 checks.append((label, name, reference))
 
     def verify(extract: _ExtractRecipe) -> None:
@@ -521,7 +528,9 @@ def _recipe_errors(label: str | None, reference: str) -> Iterator[None]:
     raise AshibaError(
         "verify sdist recipe",
         f"{platform}locked {reference}, {reason}",
-        "select a Conan home with complete export sources, or set "
+        "select a Conan home with complete export sources. For downloads, "
+        "register or enable the platform's remotes and check access to the locked "
+        "revision, then retry online. To use the declared recipe archive, set "
         "ASHIBA_CONAN_HOME and ASHIBA_PACKAGE_STORAGE to empty directories "
         "and retry with ASHIBA_MODE=development. If a wrapper sets the mode, "
         "choose development in the wrapper and update its cache paths. "

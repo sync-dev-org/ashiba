@@ -13,7 +13,7 @@ import sys
 import tarfile
 import tempfile
 import zlib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
@@ -69,6 +69,11 @@ _INVALID_HOME_CHARACTER = re.compile(r"[\r\n\0\ufffd\ud800-\udfff]")
 # Conan saves these sibling directories under the same names in recipe.tgz.
 _EXPORT = "e"
 _EXPORT_SOURCES = "es"
+
+_REMOTE_OPERATION = "configure Conan remotes"
+_REMOTE_ACTION = (
+    "check the remotes in the selected Conan home, then retry ashiba prepare"
+)
 
 
 def _run(
@@ -540,6 +545,7 @@ class Conan:
     # A separate log directory is used by sdist creation, whose caller owns
     # cleanup of the enclosing temporary workspace.
     _log_directory: Path | None = None
+    _storage_override: tuple[str, ...] = ()
 
     def _failure_log(self, name: str) -> Path:
         directory = self._log_directory or self._output / "logs"
@@ -792,22 +798,55 @@ class Conan:
             ) from None
         if remote_binaries is None:
             return storage
-        operation = "configure Conan remotes"
-        action = (
-            "check the remotes in the selected Conan home, then retry ashiba prepare"
+        by_name = self._select_remotes(remotes)
+        default_home = (
+            Path(
+                self.environment.get("HOME")
+                or self.environment.get("USERPROFILE")
+                or Path.home()
+            )
+            / ".conan2"
         )
+        updates = [
+            name
+            for name in remotes
+            if by_name[name].get("recipes_only", False) != (not remote_binaries)
+        ]
+        if home.resolve() == default_home.resolve() and updates:
+            print(f"Updating remote binary settings in the default Conan home: {home}")
+        for name in updates:
+            _execute(
+                [
+                    self.executable,
+                    "remote",
+                    "update",
+                    f"--recipes-only={not remote_binaries}",
+                    "--",
+                    name,
+                ],
+                self.environment,
+                _REMOTE_OPERATION,
+                _REMOTE_ACTION,
+            )
+        return storage
+
+    def _select_remotes(self, remotes: tuple[str, ...]) -> dict:
         result = _execute(
             [self.executable, "remote", "list", "--format=json"],
             self.environment,
-            operation,
-            action,
+            _REMOTE_OPERATION,
+            _REMOTE_ACTION,
+            cwd=self._cwd,
+            failure_log=self._failure_log("list-remotes.log"),
         )
-        available = _json_result(result, operation, action)
+        available = _json_result(result, _REMOTE_OPERATION, _REMOTE_ACTION)
         if not isinstance(available, list) or any(
             not isinstance(r, dict) or not isinstance(r.get("name"), str)
             for r in available
         ):
-            raise AshibaError(operation, "Conan returned no remote list", action)
+            raise AshibaError(
+                _REMOTE_OPERATION, "Conan returned no remote list", _REMOTE_ACTION
+            )
         by_name = {remote["name"]: remote for remote in available}
         for name in remotes:
             remote = by_name.get(name)
@@ -842,36 +881,7 @@ class Conan:
                 "unintended remotes with conan remote disable in the selected Conan "
                 "home, then retry ashiba prepare",
             )
-        default_home = (
-            Path(
-                self.environment.get("HOME")
-                or self.environment.get("USERPROFILE")
-                or Path.home()
-            )
-            / ".conan2"
-        )
-        updates = [
-            name
-            for name in remotes
-            if by_name[name].get("recipes_only", False) != (not remote_binaries)
-        ]
-        if home.resolve() == default_home.resolve() and updates:
-            print(f"Updating remote binary settings in the default Conan home: {home}")
-        for name in updates:
-            _execute(
-                [
-                    self.executable,
-                    "remote",
-                    "update",
-                    f"--recipes-only={not remote_binaries}",
-                    "--",
-                    name,
-                ],
-                self.environment,
-                operation,
-                action,
-            )
-        return storage
+        return by_name
 
     def require_cached_tools(self, graph: tuple[str, ...]) -> None:
         """Reject missing CMake/Ninja binaries before dependency installation."""
@@ -1012,7 +1022,7 @@ class Conan:
     def _recipe_export(self, reference: str, operation: str) -> Path:
         action = "prepare the locked recipe with ashiba prepare --stage recipes"
         result = _execute(
-            [self.executable, "cache", "path", reference],
+            [self.executable, "cache", "path", reference, *self._storage_override],
             self.environment,
             operation,
             action,
@@ -1057,7 +1067,7 @@ class Conan:
     def _check_recipe(
         self, reference: str, *, allow_unfetched: bool = False
     ) -> tuple[list[bytes], bool]:
-        """Check both export trees and return the manifest entries and completeness."""
+        """Check both export trees and return the manifest and whether es exists."""
         operation = "check recipe integrity"
         action = "select a complete Conan cache"
         export = self.recipe_folder(reference)
@@ -1071,7 +1081,14 @@ class Conan:
             path = Path(temporary) / "recipe.json"
             path.write_text(json.dumps(listing), encoding="utf-8")
             _execute(
-                [self.executable, "cache", "check-integrity", "--list", str(path)],
+                [
+                    self.executable,
+                    "cache",
+                    "check-integrity",
+                    "--list",
+                    str(path),
+                    *self._storage_override,
+                ],
                 self.environment,
                 operation,
                 action,
@@ -1083,20 +1100,73 @@ class Conan:
         # Only when es is absent, Conan 2.34 skips the entire export_source
         # prefix, including ordinary exports such as export_source.txt.
         sources, _ = _recipe_sources(export)
-        complete = True
         if sources is None:
+            has_manifest_sources = False
             for line in manifest:
                 if line.startswith(b"export_source/"):
-                    complete = False
+                    has_manifest_sources = True
                 elif line.startswith(b"export_source"):
                     raise AshibaError(operation, "missing recipe export", action)
-        if not complete and not allow_unfetched:
-            raise AshibaError(operation, "missing export sources", action)
-        return manifest, complete
+            if has_manifest_sources and not allow_unfetched:
+                raise AshibaError(operation, "missing export sources", action)
+        return manifest, sources is not None
 
-    def save_recipe(self, reference: str) -> Path:
-        """Save one complete recipe in the sdist hook's temporary output."""
-        self._check_recipe(reference)
+    def save_recipe(
+        self, reference: str, *, remotes: Callable[[], tuple[str, ...]] | None = None
+    ) -> Path:
+        """Save the locked recipe, retrieving missing export sources when allowed."""
+        _, has_sources = self._check_recipe(reference, allow_unfetched=True)
+        if has_sources:
+            return self._save_recipe(reference)
+        if remotes is None:
+            raise AshibaError(
+                "check recipe integrity",
+                "missing export sources",
+                "select a complete Conan cache",
+            )
+        return self._refetch_recipe(reference, remotes())
+
+    def _refetch_recipe(self, reference: str, remotes: tuple[str, ...]) -> Path:
+        operation = "download locked recipe"
+        action = "check access to the declared Conan remotes and the locked revision"
+        self._select_remotes(remotes)
+        failure = "no Conan remote supplied complete export sources"
+        for remote in remotes:
+            # Conan skips downloads of revisions already in storage, including
+            # an export left behind when the previous sources download failed.
+            with tempfile.TemporaryDirectory(
+                dir=self._output, ignore_cleanup_errors=self._log_directory is not None
+            ) as storage:
+                isolated = replace(
+                    self,
+                    _storage_override=("-cc", f"core.cache:storage_path={storage}"),
+                )
+                try:
+                    _execute(
+                        [
+                            self.executable,
+                            "download",
+                            reference,
+                            "--only-recipe",
+                            f"--remote={remote}",
+                            *isolated._storage_override,
+                        ],
+                        self.environment,
+                        operation,
+                        action,
+                        cwd=self._cwd,
+                        failure_log=self._failure_log("download-recipe.log"),
+                    )
+                    _, has_sources = isolated._check_recipe(reference)
+                except AshibaError as error:
+                    failure = f"remote {remote}: {error.reason}"
+                    continue
+                if has_sources:
+                    return isolated._save_recipe(reference)
+                failure = f"remote {remote}: missing export sources"
+        raise AshibaError(operation, failure, action)
+
+    def _save_recipe(self, reference: str) -> Path:
         stage = Path(tempfile.mkdtemp(dir=self._output))
         archive = stage / "recipe.tgz"
         # Conan writes a fixed pkglist.json in tempfile.gettempdir().
@@ -1109,6 +1179,7 @@ class Conan:
                 "--no-source",
                 "--file",
                 str(archive),
+                *self._storage_override,
             ],
             {
                 **self.environment,
@@ -1118,13 +1189,14 @@ class Conan:
             },
             "save sdist recipe",
             "check the locked recipe and temporary directory",
+            cwd=self._cwd,
             failure_log=self._failure_log("cache-save.log"),
         )
         return archive
 
     def _restore_recipe(
         self, archive: Path, reference: str, folder: str
-    ) -> list[bytes]:
+    ) -> tuple[list[bytes], bool]:
         operation = "restore sdist recipe"
         action = "check the sdist and Conan cache"
         result = _execute(
@@ -1146,8 +1218,7 @@ class Conan:
             raise AshibaError(
                 operation, "unexpected restored recipe list", action
             ) from None
-        manifest, _ = self._check_recipe(reference)
-        return manifest
+        return self._check_recipe(reference)
 
     def restore_recipe(
         self, source: Path, reference: str, *, storage: Path | None = None
@@ -1180,18 +1251,28 @@ class Conan:
                 },
                 _cwd=stage,
             )
-            expected = isolated._restore_recipe(archive, reference, folder)
+            expected, bundled_sources = isolated._restore_recipe(
+                archive, reference, folder
+            )
             if storage is None:
+                if not bundled_sources:
+                    raise AshibaError(
+                        "verify saved recipe",
+                        "missing export sources",
+                        "rebuild the sdist with a complete Conan cache",
+                    )
                 return
             if self.recipe_cached(reference):
-                manifest, complete = self._check_recipe(reference, allow_unfetched=True)
+                manifest, cached_sources = self._check_recipe(
+                    reference, allow_unfetched=True
+                )
                 if manifest != expected:
                     raise AshibaError(
                         "check cached recipe",
                         "cached manifest differs from the saved recipe",
                         "choose an empty Conan cache",
                     )
-                if complete:
+                if cached_sources or not bundled_sources:
                     return
             elif os.path.lexists(storage / folder):
                 raise AshibaError(

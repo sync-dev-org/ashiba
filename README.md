@@ -17,7 +17,7 @@ requirements and put the wrapper on `backend-path`:
 
 ```toml
 [build-system]
-requires = ["ashiba==0.21.0", "conan==2.34.0"]
+requires = ["ashiba==0.22.0", "conan==2.34.0"]
 build-backend = "backend"
 backend-path = ["_build"]
 
@@ -459,7 +459,7 @@ checkout.
 | `conan-home` | Explicit Conan home, reusable across preparation stages. |
 | `package-storage` | Explicit Conan package storage directory, reusable across stages. |
 | `remote-binaries` | Boolean; default `false`. Only development mode permits `true`. |
-| `remotes` | Nonempty list of distinct Conan remote names; default `["conancenter"]`. Online modes require Conan's name matching to select exactly the declared names before resolving the graph. Offline mode ignores the list. |
+| `remotes` | Nonempty list of distinct Conan remote names; default `["conancenter"]`. Online modes require Conan's name matching to select exactly the declared names before resolving the graph or refetching export sources for an sdist. Sdist creation reads this setting only when a refetch is needed. Offline mode ignores the list. |
 | `conan-version` | Exact `X.Y.Z`, required only in `ashiba.toml`. Python projects use one `conan==X.Y.Z` in `[build-system].requires` instead. |
 | `purposes` | Tables named `wheel`, `cpp`, and `test` that override settings for that purpose. |
 | `platforms` | Tables named `linux-x86_64`, `windows-x86_64`, and `macos-aarch64` that override settings for the running platform. Allowed at the base and inside each purpose table. |
@@ -620,12 +620,16 @@ in the file. Set `ASHIBA_MODE=offline` to build the whole sdist offline.
 `Backend(settings=...)` uses the mode in the settings supplied by the wrapper.
 Creating an sdist in release mode requires neither `binaries` nor `baseline`.
 
-Offline sdist creation uses only locked recipes already in the Conan cache,
-even when rebuilding from an extracted sdist. If a recipe is missing, rerun
-the same sdist build with `ASHIBA_MODE=development`. If the wrapper sets the
-mode, change that setting to `development`. To reuse the cache in a later
-offline build, select the same persistent Conan home and package storage
-for both builds.
+Offline sdist creation requires the locked recipes and their export sources
+directories (`es`, which may be empty) in the selected Conan cache, even when
+rebuilding from an extracted sdist. For recipes prepared online, use the same
+persistent Conan home and package storage for a later offline build.
+
+In development and release modes, if a cached recipe lacks `es`, ashiba
+refetches the exact locked recipe from the wheel platform's declared
+`remotes`. It uses the selected Conan home's registered remotes and
+authentication with temporary package storage. The selected cache's recipe
+stays unchanged.
 
 For each name, ashiba writes one file, `ashiba-recipes/<name>/recipe.tgz`.
 The pinned Conan CLI must support `conan cache save --no-source` (tested with
@@ -642,24 +646,29 @@ replaced entries elsewhere in the sdist retain their original contents.
 In every mode, ashiba reads each saved recipe from the finished sdist before
 publishing it. It checks the archive members and the single recipe reference
 in `pkglist.json`, restores the recipe into a separate empty Conan home, and
-checks the complete reference against the lock. It requires the export and
-all export sources listed in the manifest and runs `conan cache check-integrity`.
+checks the complete reference against the lock. It requires the export, the
+`es` directory, and all export sources listed in the manifest, then runs
+`conan cache check-integrity`.
 This verification uses no remotes or authentication. If any check fails,
 ashiba leaves any existing sdist untouched.
 
 In development and release modes, preparation from an extracted sdist
-performs the same checks before using the selected Conan cache. It reuses
+verifies the locked recipe before using the selected Conan cache. It reuses
 a complete entry, restores a missing entry, or fills in unfetched export
-sources with `conan cache restore`. The recipe's export hooks do not run
-during restoration. Offline preparation uses only the selected cache and
-does not restore bundles into it.
+sources from the bundled recipe with `conan cache restore`. Older bundles
+without an `es` directory remain readable if their integrity checks pass.
+The recipe's export hooks do not run during restoration. Offline preparation
+uses only the selected cache and does not restore bundles into it.
 
-If the selected cache is incomplete when saving a recipe or conflicts
-with the bundle during preparation, choose a complete cache. You can also
-set **both** `ASHIBA_CONAN_HOME` and `ASHIBA_PACKAGE_STORAGE` to empty
-directories and retry with `ASHIBA_MODE=development`. If a wrapper supplies
-these settings, change them in the wrapper. If the bundle itself is invalid,
-rebuild the sdist with a complete cache and the matching lock.
+If an offline sdist build reports missing export sources, select a complete
+cache or retry with `ASHIBA_MODE=development`. For a failed refetch, verify
+that the declared remote is registered and enabled in the selected Conan
+home and that your login can access the locked revision. To populate a cache
+from the declared recipe archive, set **both** `ASHIBA_CONAN_HOME` and
+`ASHIBA_PACKAGE_STORAGE` to empty directories and retry in development mode.
+If a wrapper supplies these settings, change them in the wrapper. If the
+bundle fails verification, rebuild the sdist with a complete cache and the
+matching lock.
 
 A checkout or extracted sdist can supply `ashiba-recipes/<name>/conanfile.py`
 and its inputs. In this case ashiba exports a temporary copy and compares
@@ -827,7 +836,7 @@ for their public sources. Check `restore.json` from `fetch` and
 Install the tools for a standalone C++ project, then prepare its `ashiba.toml`:
 
 ```sh
-uv tool install ashiba==0.21.0
+uv tool install ashiba==0.22.0
 uv tool install conan==2.34.0
 ashiba prepare . --purpose cpp --stage all
 ```
@@ -992,7 +1001,9 @@ During sdist creation, logs are under a dedicated system temporary directory.
 |---|---|
 | Dependency installation (`conan install`) | `logs/install-dependencies.log` |
 | Build tool binary check (`conan graph info`) | `logs/check-build-tool-binaries.log` |
+| Remote listing (`conan remote list`) | `logs/list-remotes.log` |
 | Recipe export (`conan export`) | `logs/export-recipe.log` |
+| Recipe refetch (`conan download`) | `logs/download-recipe.log` |
 | Recipe cache lookup (`conan list` or `conan cache path`) | `logs/cache-path.log` |
 | Recipe integrity check (`conan cache check-integrity`) | `logs/check-recipe-integrity.log` |
 | Recipe archive creation and option check (`conan cache save`) | `logs/cache-save.log` |
@@ -1014,8 +1025,10 @@ follow the error's next action. If the log cannot be written, the error still
 identifies the original failed operation and the log path that could not be
 written.
 
-Preparation skips the log when it detects any of the following Conan
-authentication inputs or cannot determine whether they are present.
+Ashiba skips the log when it detects any of the following Conan authentication
+inputs or cannot determine whether they are present. An sdist recipe refetch
+uses the selected Conan home's authentication inputs with temporary package
+storage.
 
 - `CONAN_LOGIN_USERNAME` or `CONAN_PASSWORD` in Conan's environment, including
   the forms with a remote name appended (for example, `CONAN_PASSWORD_MYREMOTE`).
