@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.22.1
+
+A bug fix for Windows. There are no breaking changes or migrations.
+
+- Activate Conan's build and runtime environments on recent Windows versions
+  when the supplied base environment has no `SYSTEMROOT`, including an empty
+  environment. ashiba supplies the value from its own process, and the returned
+  environment contains it.
+
 ## 0.22.0
 
 - Refetch missing Conan recipe export sources from the declared wheel-platform

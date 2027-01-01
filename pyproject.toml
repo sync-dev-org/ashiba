@@ -38,10 +38,9 @@ include = ["/src", "/tests", "/pyproject.toml", "/README.md", "/LICENSE", "/CHAN
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
-# With -n, idle pytest-xdist workers take queued tests from busy ones, so the
-# long parametrized Conan tests do not finish on a few workers at the end.
-# The worker count is chosen by whoever runs the tests.
-addopts = "--strict-markers -p no:tach --dist worksteal"
+# Feed each available worker one more test at a time after the initial pair.
+# tests/conftest.py puts expensive builds first in the shared queue.
+addopts = "--strict-markers -p no:tach --dist load --maxschedchunk=1"
 markers = ["req(id): adopted specification item verified by the test"]
 
 [tool.ruff]

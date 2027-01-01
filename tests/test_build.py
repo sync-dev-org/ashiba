@@ -2181,15 +2181,15 @@ def recipe_project_template(tmp_path_factory):
     (source / "not-exported.txt").write_text("must not enter the sdist\n")
     reference = conan.export_recipe(source, "sdk/1.2.3#" + "0" * 32)
     folder = conan.recipe_folder(reference)
+    with tarfile.open(root / "recipes.tgz", "w:gz") as destination:
+        destination.add(license_file, arcname="LICENSE")
+        destination.add(source, arcname="recipes/sdk")
     contents = {
         p.relative_to(folder).as_posix(): p.read_bytes()
         for p in folder.rglob("*")
         if p.is_file()
     }
-    with tarfile.open(root / "recipes.tgz", "w:gz") as destination:
-        destination.add(license_file, arcname="LICENSE")
-        destination.add(source, arcname="recipes/sdk")
-    return root, reference, contents
+    return root, reference, contents, folder.relative_to(root)
 
 
 @pytest.fixture
@@ -2197,11 +2197,11 @@ def recipe_project(recipe_project_template, project, tmp_path):
     """An archive contains the exact Conan export plus a file Conan does not export.
 
     The test gets its own copy of the recipe source, the archive and the Conan home
-    with the export; the Conan cache database stores folders relative to the cache.
+    with the export. Conan stores export paths relative to the cache, so the
+    path found by the CLI in the template also locates the test's own copy.
     """
-    template, reference, contents = recipe_project_template
+    template, reference, contents, relative_export = recipe_project_template
     shutil.copytree(template, tmp_path, symlinks=True, dirs_exist_ok=True)
-    conan = seed_conan(tmp_path)
     archive = tmp_path / "recipes.tgz"
     (project / "conanfile.py").write_text("# consumer\n")
     (project / "conan.lock").write_text(json.dumps({"requires": [reference]}))
@@ -2218,7 +2218,7 @@ def recipe_project(recipe_project_template, project, tmp_path):
             f'sha256 = "{hashlib.sha256(archive.read_bytes()).hexdigest()}"\n'
             'names = ["sdk"]\ninclude-sdist = true\n'
         )
-    return conan, reference, contents, archive
+    return tmp_path / relative_export, reference, contents, archive
 
 
 @pytest.mark.req("SP-ASHIBA-017")
@@ -2265,7 +2265,7 @@ def test_sdist_bundles_locked_cache_exports_without_changing_source(
     project, recipe_project, tmp_path, monkeypatch, cached, binding
 ):
     """A real sdist restores complete locked recipes in a fresh home."""
-    conan, reference, contents, original_archive = recipe_project
+    _, reference, contents, original_archive = recipe_project
     target_home = tmp_path / ("seed-home" if cached else "build-home")
     monkeypatch.setenv("CONAN_HOME", str(target_home))
     if cached:
@@ -2406,7 +2406,8 @@ def test_sdist_bundles_user_only_references_for_preparation_in_a_fresh_cache(
     project, recipe_project, tmp_path, monkeypatch
 ):
     """A bundled user-only recipe matches the lock without its original archive."""
-    conan, _, _, original_archive = recipe_project
+    conan = seed_conan(tmp_path)
+    _, _, _, original_archive = recipe_project
     reference = conan.export_recipe(
         tmp_path / "recipes" / "sdk", "sdk/1.2.3@sync-dev-org#" + "0" * 32
     )
@@ -2543,7 +2544,8 @@ def test_sdist_bundles_export_sources_and_restores_the_locked_revision(
     """Exports and export sources retain their paths and revision in a fresh cache."""
     from dataclasses import replace
 
-    conan, _, _, original_archive = recipe_project
+    conan = seed_conan(tmp_path)
+    _, _, _, original_archive = recipe_project
     source = tmp_path / "recipes" / "sdk"
     with (source / "conanfile.py").open("a") as stream:
         stream.write('    exports_sources = "sources/*", "patches/*"\n')
@@ -2678,7 +2680,8 @@ def test_sdist_preserves_different_export_and_export_source_contents(
     project, recipe_project, tmp_path, monkeypatch, conflict
 ):
     """The two cache trees can share a path even when a wrapper cannot merge them."""
-    conan, _, _, original_archive = recipe_project
+    conan = seed_conan(tmp_path)
+    _, _, _, original_archive = recipe_project
     source = tmp_path / "recipes" / "sdk"
     with (source / "conanfile.py").open("a") as stream:
         stream.write(
@@ -2710,7 +2713,8 @@ def test_sdist_preserves_matching_recipe_symlinks_and_the_locked_revision(
     """Both cache trees retain the original link text after sdist extraction."""
     from dataclasses import replace
 
-    conan, _, _, original_archive = recipe_project
+    conan = seed_conan(tmp_path)
+    _, _, _, original_archive = recipe_project
     source = tmp_path / "recipes" / "sdk"
     with (source / "conanfile.py").open("a") as stream:
         stream.write(
@@ -2748,10 +2752,12 @@ def test_sdist_preserves_matching_recipe_symlinks_and_the_locked_revision(
     fresh = checked_conan("2.34.0", result.output, environ=result.environment)
     assert fresh.recipe_cached(reference)
     assert result.recipe_references == (reference,)
+    export = fresh.recipe_folder(reference)
+    sources = fresh.recipe_source_folder(reference, export=export)
     for relative, target in links.items():
-        assert os.readlink(fresh.recipe_source_folder(reference) / relative) == target
+        assert os.readlink(sources / relative) == target
         if relative != "source-only-link":
-            assert os.readlink(fresh.recipe_folder(reference) / relative) == target
+            assert os.readlink(export / relative) == target
 
 
 @pytest.mark.req("SP-ASHIBA-018")
@@ -2762,7 +2768,8 @@ def test_sdist_preserves_different_links_in_separate_recipe_trees(
     project, recipe_project, tmp_path, monkeypatch, conflict
 ):
     """Different links remain distinct in the sdist and conflict in a merged folder."""
-    conan, _, _, original_archive = recipe_project
+    conan = seed_conan(tmp_path)
+    _, _, _, original_archive = recipe_project
     source = tmp_path / "recipes" / "sdk"
     if conflict == "link-directory":
         (source / "payload").mkdir()
@@ -2901,7 +2908,8 @@ def test_sdist_rejects_different_locked_references_before_creating_archive(
     project, recipe_project, tmp_path, monkeypatch, difference
 ):
     """A cache with two locked recipes cannot produce an incomplete successful sdist."""
-    conan, first, _, _ = recipe_project
+    conan = seed_conan(tmp_path)
+    _, first, _, _ = recipe_project
     source = tmp_path / "recipes" / "sdk"
     if difference == "revision":
         with (source / "conanfile.py").open("a") as stream:
@@ -3012,7 +3020,7 @@ def test_offline_sdist_requires_the_cached_recipe(
     available,
 ):
     """Only the locked cache export can supply a recipe for an offline sdist."""
-    conan, reference, contents, recipe_archive = recipe_project
+    export, reference, contents, recipe_archive = recipe_project
     monkeypatch.delenv("ASHIBA_MODE", raising=False)
     path = project / "pyproject.toml"
     backend = build.Backend()
@@ -3041,9 +3049,7 @@ def test_offline_sdist_requires_the_cached_recipe(
     home = tmp_path / ("seed-home" if available == "cache" else "offline-home")
     monkeypatch.setenv("CONAN_HOME", str(home))
     if available in ("sdist", "checkout"):
-        shutil.copytree(
-            conan.recipe_folder(reference), project / "ashiba-recipes" / "sdk"
-        )
+        shutil.copytree(export, project / "ashiba-recipes" / "sdk")
     if available == "sdist":
         (project / "PKG-INFO").touch()
     restore_homes = []
@@ -3094,9 +3100,9 @@ def test_offline_recipe_stage_requires_the_exact_cached_revision(
     project, recipe_project, tmp_path, monkeypatch, capsys, cache_state
 ):
     """The recipe stage cannot fill gaps in the offline cache from a local copy."""
-    conan, reference, _, archive = recipe_project
+    export, reference, _, archive = recipe_project
     local = project / "ashiba-recipes" / "sdk"
-    shutil.copytree(conan.recipe_folder(reference), local)
+    shutil.copytree(export, local)
     monkeypatch.setenv("CONAN_HOME", str(tmp_path / "other-home"))
     if cache_state == "different-revision":
         other = tmp_path / "recipes" / "sdk"
@@ -3201,7 +3207,7 @@ def test_sdist_reports_conflicting_references_across_wheel_platforms(
     project, recipe_project, wheel_platforms, tmp_path, monkeypatch, difference
 ):
     """A platform cannot lock a bundled name to a different reference."""
-    conan, reference, _, _ = recipe_project
+    _, reference, _, _ = recipe_project
     host, other = wheel_platforms
     revision = reference.split("#")[1]
     other_reference = (
@@ -3218,7 +3224,7 @@ def test_sdist_reports_conflicting_references_across_wheel_platforms(
         )
         if difference == "without-inclusion":
             config.write("recipes = { include-sdist = false }\n")
-    monkeypatch.setenv("CONAN_HOME", conan.environment["CONAN_HOME"])
+    monkeypatch.setenv("CONAN_HOME", str(tmp_path / "seed-home"))
     commands = observe_processes(monkeypatch)
     output = tmp_path / "sdist"
 
@@ -3343,7 +3349,7 @@ def test_sdist_reuses_a_single_archive_for_distinct_wheel_locks(
     host, other = wheel_platforms
     third = ({"linux-x86_64", "windows-x86_64", "macos-aarch64"} - {host, other}).pop()
     archive, other_reference, _ = wheel_recipe_template
-    _, reference, _ = recipe_project_template
+    _, reference, _, _ = recipe_project_template
     (project / "conanfile.py").write_text("# consumer\n")
     (project / "profile").write_text("[settings]\n")
     (project / "conan.lock").write_text(json.dumps({"requires": [reference]}))
@@ -3631,7 +3637,8 @@ def test_sdist_verifies_offline_in_an_empty_home_despite_conanrc(
     project, recipe_project, tmp_path, monkeypatch
 ):
     """The restore for verification uses its own cache despite both .conanrc files."""
-    conan, reference, _, _ = recipe_project
+    _, reference, _, _ = recipe_project
+    conan = seed_conan(tmp_path)
     selected = Path(conan.environment["CONAN_HOME"])
     monkeypatch.setenv("CONAN_HOME", str(selected))
     monkeypatch.setenv("ASHIBA_MODE", "offline")
@@ -3678,9 +3685,10 @@ def recipe_trees(conan, reference):
             if p.is_file()
         }
 
-    exported = files(conan.recipe_folder(reference))
+    export = conan.recipe_folder(reference)
+    exported = files(export)
     del exported["conanmanifest.txt"]
-    sources = conan.recipe_source_folder(reference)
+    sources = conan.recipe_source_folder(reference, export=export)
     return exported, files(sources) if sources else {}
 
 
@@ -3955,8 +3963,8 @@ def cache_without_sources(root, run_conan, template, filename):
             check=True,
         )
     assert json.loads(lock.read_text())["requires"][0].split("%")[0] == ref
-    assert conan.recipe_source_folder(ref) is None
     export = conan.recipe_folder(ref)
+    assert conan.recipe_source_folder(ref, export=export) is None
     assert not (export.parent / "es").exists()
     manifest = (export / "conanmanifest.txt").read_text()
     if filename is None:
@@ -4368,7 +4376,8 @@ def test_missing_export_source_prefix_file_stops_bundling_and_cache_repair(
     project, recipe_project, tmp_path, monkeypatch, run_conan, operation
 ):
     """A missing export_source.txt is never repairable as unfetched sources."""
-    conan, reference, _, _ = recipe_project
+    conan = seed_conan(tmp_path)
+    _, reference, _, _ = recipe_project
     recipe = tmp_path / "recipes" / "sdk"
     (recipe / "conanfile.py").write_text(
         "from conan import ConanFile\nclass SDK(ConanFile):\n"
@@ -4405,9 +4414,9 @@ def test_sdist_requires_readable_export_sources_even_for_an_exports_only_recipe(
     recipe_project, tmp_path, monkeypatch
 ):
     """An unreadable sources directory cannot establish a complete recipe."""
-    conan, locked, _, _ = recipe_project
-    monkeypatch.setenv("CONAN_HOME", conan.environment["CONAN_HOME"])
-    sources = conan.recipe_folder(locked).parent / "es"
+    export, locked, _, _ = recipe_project
+    monkeypatch.setenv("CONAN_HOME", str(tmp_path / "seed-home"))
+    sources = export.parent / "es"
     iterdir = Path.iterdir
 
     def deny_sources(path):
@@ -5083,7 +5092,7 @@ def test_sdist_refetches_from_the_selected_authenticated_conan_home(
 @pytest.fixture(scope="session")
 def shifted_recipe_template(tmp_path_factory, recipe_project_template):
     """Export both revisions of a recipe that adds src/ to every source path."""
-    template, reference, _ = recipe_project_template
+    template, reference, _, _ = recipe_project_template
     root = tmp_path_factory.mktemp("shifted-recipe")
     recipe = root / "sdk"
     shutil.copytree(template / "recipes" / "sdk", recipe)
@@ -5181,7 +5190,8 @@ def test_sdist_keeps_a_file_exported_from_outside_the_recipe(
     project, recipe_project, tmp_path, monkeypatch
 ):
     """The cached export carries the notice when the recipe needs its parent."""
-    conan, reference, _, _ = recipe_project
+    conan = seed_conan(tmp_path)
+    _, reference, _, _ = recipe_project
     recipe = tmp_path / "recipes" / "sdk"
     (recipe.parent / "NOTICE").write_text("outside the recipe\n")
     with (recipe / "conanfile.py").open("a") as file:
@@ -5391,7 +5401,8 @@ def test_sdist_round_trip_preserves_a_plus_in_the_recipe_name(
     recipe_project, project, tmp_path, monkeypatch
 ):
     """A recipe named lib+c survives bundling and preparation in a fresh cache."""
-    conan, _, _, original = recipe_project
+    conan = seed_conan(tmp_path)
+    _, _, _, original = recipe_project
     recipe = tmp_path / "recipes" / "sdk"
     source = recipe / "conanfile.py"
     source.write_text(source.read_text().replace('"sdk"', '"lib+c"'))
@@ -5614,7 +5625,8 @@ def test_sdist_retains_failed_remote_listing_log(
 @pytest.fixture
 def sdist_export_requires_notice(project, recipe_project, tmp_path, monkeypatch):
     """Seed a locked recipe whose source archive lacks a file required by export."""
-    conan, reference, _, archive = recipe_project
+    conan = seed_conan(tmp_path)
+    _, reference, _, archive = recipe_project
     recipe = tmp_path / "recipes" / "sdk"
     (recipe.parent / "NOTICE").write_text("outside the archive\n")
     with (recipe / "conanfile.py").open("a") as file:

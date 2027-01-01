@@ -903,15 +903,17 @@ def template_conan(root):
     )
 
 
-def copy_template(template, tmp_path, conan):
+def copy_template(template, tmp_path):
     """Give one test a private copy of a prepared project and its Conan home.
 
-    The Conan cache database stores package folders relative to the cache, so the
-    copied home works in the test's directory. The copy replaces only files that
-    the test's fresh home also has, as the template home started the same way.
+    Reuse the environment checked by the real CLI when creating the template.
+    The cache stores package folders relative to the cache, so only the home
+    needs to change when copying the project to a test's directory.
     """
-    shutil.copytree(template, tmp_path, symlinks=True, dirs_exist_ok=True)
-    return load_settings(tmp_path, environ={}), dict(conan.environment)
+    root, environment = template
+    shutil.copytree(root, tmp_path, symlinks=True, dirs_exist_ok=True)
+    env = {**environment, "CONAN_HOME": str(tmp_path / "home")}
+    return env
 
 
 @pytest.fixture(scope="session")
@@ -1009,13 +1011,14 @@ def native_project_template(tmp_path_factory, run_conan, write_profile):
         'lockfile = "conan.lock"\nhost-profile = "./profile"\n'
         'build-profile = "./profile"\noutput = "out"\n'
     )
-    return root
+    return root, conan.environment
 
 
 @pytest.fixture
-def native_project(native_project_template, tmp_path, conan):
+def native_project(native_project_template, tmp_path):
     """Copy the tiny packages, profiles and locked consumer graph for one test."""
-    return copy_template(native_project_template, tmp_path, conan)
+    env = copy_template(native_project_template, tmp_path)
+    return load_settings(tmp_path, environ={}), env
 
 
 def observe_processes(monkeypatch):
@@ -1944,8 +1947,7 @@ def test_remote_binary_choice_is_rejected_outside_development(native_project, mo
 def binary_job_template(native_project_template, tmp_path_factory, run_conan):
     """Save the dependency binary from the native project to a local archive once."""
     root = tmp_path_factory.mktemp("binary-job")
-    shutil.copytree(native_project_template, root, symlinks=True, dirs_exist_ok=True)
-    env = dict(template_conan(root).environment)
+    env = copy_template(native_project_template, root)
     source = root / "dependency"
     run_conan(
         [
@@ -1981,13 +1983,14 @@ def binary_job_template(native_project_template, tmp_path_factory, run_conan):
         text=True,
         check=True,
     )
-    return root
+    return root, env
 
 
 @pytest.fixture
-def binary_job(binary_job_template, tmp_path, conan, monkeypatch):
+def binary_job(binary_job_template, tmp_path, monkeypatch):
     """Replace authenticated retrieval; the fetched fixture uses real cache restore."""
-    settings, env = copy_template(binary_job_template, tmp_path, conan)
+    env = copy_template(binary_job_template, tmp_path)
+    settings = load_settings(tmp_path, environ={})
     archive = tmp_path / "binary.tgz"
     baseline = tmp_path / "baseline.json"
     baseline.write_text('{"host": [], "build": []}')
@@ -2106,8 +2109,9 @@ def remote_recipe(native_project_template, tmp_path_factory):
     root = tmp_path_factory.mktemp("remote-recipe")
     folder = root / "remoteonly"
     folder.mkdir()
+    template, _ = native_project_template
     content = (
-        (native_project_template / "dependency" / "conanfile.py")
+        (template / "dependency" / "conanfile.py")
         .read_text()
         .replace("name = 'dependency'", "name = 'remoteonly'")
     )
@@ -2907,7 +2911,8 @@ def test_offline_preparation_uses_binary_restored_into_configured_storage(
     binary_job_template, tmp_path, conan, run_conan
 ):
     """An offline install uses the binary restored by Conan into the home's cache."""
-    settings, env = copy_template(binary_job_template, tmp_path, conan)
+    env = copy_template(binary_job_template, tmp_path)
+    settings = load_settings(tmp_path, environ={})
     home = Path(env["CONAN_HOME"])
     storage = tmp_path / "existing packages"
     (home / "p").rename(storage)

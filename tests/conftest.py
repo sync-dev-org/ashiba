@@ -1,5 +1,6 @@
 """Shared process helpers for test setup, without product-module imports."""
 
+import argparse
 import configparser
 import os
 import shutil
@@ -8,6 +9,56 @@ import sys
 from pathlib import Path
 
 import pytest
+from xdist import is_xdist_worker
+
+
+def _shares(value):
+    """Parse "1,2/5" into the zero-based shares and the number of shares."""
+    try:
+        shares, count = value.split("/")
+        shares, count = {int(share) for share in shares.split(",")}, int(count)
+    except ValueError:
+        shares, count = {0}, 0
+    if not all(1 <= share <= count for share in shares):
+        raise argparse.ArgumentTypeError(
+            "must be <share>[,<share>...]/<count>, for example 1/2 or 1,2/5"
+        )
+    return [share - 1 for share in sorted(shares)], count
+
+
+def pytest_addoption(parser):
+    parser.addoption(
+        "--part",
+        type=_shares,
+        metavar="SHARES/COUNT",
+        help="run these shares of the suite, when other hosts run the others: 1,2/5",
+    )
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(session, config, items):
+    """Start long builds early and leave short tests to fill the last gaps."""
+    part = config.getoption("--part")
+    if not part and not is_xdist_worker(session):
+        return
+
+    def priority(item):
+        fixtures = item.fixturenames
+        return (
+            "sdist" in item.name or "binary_job" in fixtures,
+            "project" in fixtures or "native_project_template" in fixtures,
+            "conan" in fixtures or "environment" in fixtures,
+        )
+
+    items.sort(key=priority, reverse=True)
+    if part:
+        # Dealing out the sorted tests in turn gives each share similar work.
+        shares, count = part
+        selected, deselected = [], []
+        for position, item in enumerate(items):
+            (selected if position % count in shares else deselected).append(item)
+        config.hook.pytest_deselected(items=deselected)
+        items[:] = selected
 
 
 @pytest.fixture(scope="session")
@@ -30,9 +81,14 @@ def run_conan():
 def detected_profile(tmp_path_factory, run_conan):
     """Detect the host once without opening the caller's Conan home."""
     home = tmp_path_factory.mktemp("profile-detection")
+    environment = {**os.environ, "CONAN_HOME": str(home)}
+    if os.name == "nt" and shutil.which("cl"):
+        # Conan prefers the newest installed Visual Studio, which can differ from
+        # the one whose vcvars64.bat is active for the native tests.
+        environment.update(CC="cl", CXX="cl")
     run_conan(
         ["conan", "profile", "detect"],
-        env={**os.environ, "CONAN_HOME": str(home)},
+        env=environment,
         capture_output=True,
         text=True,
         check=True,

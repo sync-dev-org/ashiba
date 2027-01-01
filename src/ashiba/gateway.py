@@ -330,6 +330,10 @@ def build_environment(
         "with conan install or ashiba prepare"
     )
     if _WINDOWS:
+        # cmd.exe in recent Windows versions needs SystemRoot to run a batch file.
+        root = os.environ.get("SYSTEMROOT")
+        if root and "SYSTEMROOT" not in {key.upper() for key in environment}:
+            environment["SYSTEMROOT"] = root
         command = (
             f'call "{output / f"conan{kind}.bat"}" >nul && '
             + subprocess.list2cmdline([sys.executable, "-c", dump])
